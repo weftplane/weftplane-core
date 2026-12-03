@@ -1,0 +1,112 @@
+{{- if .Values.rbac.create }}
+# Least privilege for the C4 gateway (frozen-CR CRUD over project
+# namespaces), the §7.9 policy watch (VWC list), and the fleet projector's
+# AgentFleet watch (read-only — Fleet is the CR's writer). No
+# cluster-wide secrets and no subresources beyond status reads the
+# informer cache performs; the one Secret Core may touch rides the
+# namespaced Role below.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [agents.weftplane.io]
+    resources: [agentreleases, agentdefinitions]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [agents.weftplane.io]
+    resources: [agentfleets]
+    verbs: [get, list, watch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "weftplane-core.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.rbac.serviceAccountName | default (include "weftplane-core.fullname" .) }}
+    namespace: {{ .Release.Namespace }}
+---
+# §7.5 bootstrap delivery: Core writes the first-run token
+# Secret in its OWN namespace only. Create is unnamed by RBAC mechanics;
+# every other verb is pinned by resourceNames to the one Secret, so Core
+# can never read or rewrite anything else's contents (update, not patch:
+# the writer uses Get+Update; patch would work but the verbs stay honest).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}-bootstrap
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [weftplane-core-bootstrap]
+    verbs: [get, update, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}-bootstrap
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "weftplane-core.fullname" . }}-bootstrap
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.rbac.serviceAccountName | default (include "weftplane-core.fullname" .) }}
+    namespace: {{ .Release.Namespace }}
+---
+# OQ-studio-03: Core is the sanctioned SandboxRun writer (D-13 — studio
+# never touches the API server). The CR and the run lease Secret live in
+# the sandbox system namespace (kube.SandboxSystemNamespace, hardcoded
+# weftplane-system), so the verbs ride a namespaced Role there — never
+# cluster-wide secrets. Create on secrets is unnamed because the name is
+# per-run (wp-sbx-<runId>-lease); the CR verbs stay nameless for the same
+# reason (sbx-<runId>).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}-sandbox
+  namespace: {{ .Values.sandbox.systemNamespace | default "weftplane-system" }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [agents.weftplane.io]
+    resources: [sandboxruns]
+    verbs: [get, create, delete]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}-sandbox
+  namespace: {{ .Values.sandbox.systemNamespace | default "weftplane-system" }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "weftplane-core.fullname" . }}-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.rbac.serviceAccountName | default (include "weftplane-core.fullname" .) }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

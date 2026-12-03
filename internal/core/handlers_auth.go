@@ -1,0 +1,345 @@
+package core
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/weftplane/weftplane-core/internal/auth"
+	"github.com/weftplane/weftplane-core/internal/httpx"
+	"github.com/weftplane/weftplane-core/internal/rbac"
+	"github.com/weftplane/weftplane-core/internal/store"
+)
+
+// SessionTTL is the §7.1 refresh-token sliding lifetime; every rotation
+// re-extends it.
+const SessionTTL = 30 * 24 * time.Hour
+
+// maxBodyJSON bounds request JSON bodies (§613-class caps).
+const maxBodyJSON = 1 << 20
+
+// decodeJSON reads a bounded JSON body.
+func decodeJSON(r *http.Request, v any) error {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyJSON+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxBodyJSON {
+		return errors.New("payload too large")
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return err
+	}
+	return nil
+}
+
+// sessionCreated is the §5.3 SessionCreated shape.
+type sessionCreated struct {
+	AccessToken  string        `json:"accessToken"`
+	RefreshToken string        `json:"refreshToken"`
+	TokenType    string        `json:"tokenType"`
+	ExpiresAt    time.Time     `json:"expiresAt"`
+	Principal    principalJSON `json:"principal"`
+}
+type principalJSON struct {
+	Type        string  `json:"type"`
+	ID          string  `json:"id"`
+	DisplayName *string `json:"displayName,omitempty"`
+	Email       *string `json:"email,omitempty"`
+}
+
+// sessionJSON is one §5.2 Session item (spec components.Session shape).
+type sessionJSON struct {
+	ID              string    `json:"id"`
+	Client          string    `json:"client"`
+	DeviceLabel     *string   `json:"deviceLabel,omitempty"`
+	CreatedAt       time.Time `json:"createdAt"`
+	LastRefreshedAt time.Time `json:"lastRefreshedAt"`
+	ExpiresAt       time.Time `json:"expiresAt"`
+}
+
+// handleSessionCreate exchanges an OIDC ID token for a Core session (§6.1):
+// verify against the IdP JWKS, JIT-provision the user, sync claim groups,
+// mint access + rotating refresh.
+func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
+	if s.idp == nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "oidc-unconfigured", Title: "No OIDC issuer configured",
+			Status: http.StatusServiceUnavailable,
+			Detail: "Set CORE_IDP_ISSUER (OIDC) or authenticate via POST /v1/auth/bootstrap/session with a bootstrap token.",
+		})
+		return
+	}
+	var req struct {
+		IDToken     string  `json:"idToken"`
+		Client      string  `json:"client"`
+		DeviceLabel *string `json:"deviceLabel"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.IDToken == "" ||
+		(req.Client != "cli" && req.Client != "console") {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid session request",
+			Status: http.StatusBadRequest,
+		})
+		return
+	}
+	claims, err := s.idp.Verify(r.Context(), req.IDToken)
+	if err != nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "invalid-id-token", Title: "ID token rejected", Status: http.StatusUnauthorized,
+		})
+		return
+	}
+	u, err := s.st.UpsertUser(r.Context(), claims.Issuer, claims.Subject, claims.Email, claims.Name)
+	if errors.Is(err, store.ErrUserDisabled) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "user-disabled", Title: "Account is disabled", Status: http.StatusForbidden,
+		})
+		return
+	}
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	groupIDs, err := s.st.SyncGroups(r.Context(), u.ID, claims.Groups)
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	refresh, refreshHash, err := auth.NewPrefixedToken(RefreshPrefix)
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	sess, err := s.st.CreateSession(r.Context(), u.ID, req.Client, req.DeviceLabel, groupIDs, refreshHash, SessionTTL)
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	s.writeSession(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh)
+}
+
+// handleSessionRefresh is the rotating refresh (§7.1): a superseded token
+// outside the grace window kills the whole family.
+func (s *Server) handleSessionRefresh(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RefreshToken string `json:"refreshToken"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid refresh request", Status: http.StatusBadRequest,
+		})
+		return
+	}
+	if !strings.HasPrefix(req.RefreshToken, RefreshPrefix) {
+		s.unauthenticated(w, r)
+		return
+	}
+	refresh, newHash, err := auth.NewPrefixedToken(RefreshPrefix)
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	rot, err := s.st.RotateRefresh(r.Context(), auth.TokenHash(req.RefreshToken), newHash, SessionTTL)
+	switch {
+	case errors.Is(err, store.ErrReuseDetected):
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "refresh-revoked", Title: "Token family revoked",
+			Status: http.StatusUnauthorized,
+		})
+		return
+	case errors.Is(err, store.ErrUnknownToken):
+		s.unauthenticated(w, r)
+		return
+	case err != nil:
+		internal(w, r)
+		return
+	}
+	// The refresh response never carries display fields — a DB read for
+	// them would buy nothing at rotation time.
+	s.writeSession(w, r, http.StatusOK, rot.UserID, nil, nil, store.Session{
+		ID: rot.SessionID, UserID: rot.UserID, ExpiresAt: time.Now().Add(SessionTTL),
+	}, refresh)
+}
+
+// handleSessionRevoke is §5.2 DELETE /v1/auth/sessions/{sessionId}: any
+// principal revokes their own sessions; iam.write (platform scope) may
+// revoke any — SAs can never match iam.* actions, keeping the
+// admin path human-only. Revocation feeds the SidDenylist (10 s staleness
+// bound) and is audited (§6.8 write-ahead).
+func (s *Server) handleSessionRevoke(w http.ResponseWriter, r *http.Request) {
+	p, ok := principalOf(r)
+	if !ok {
+		s.unauthenticated(w, r)
+		return
+	}
+	sessionID := r.PathValue("sessionId")
+	if !isUUID(sessionID) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "not-found", Title: "Session not found", Status: http.StatusNotFound,
+		})
+		return
+	}
+	owner, err := s.st.SessionOwner(r.Context(), sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "not-found", Title: "Session not found", Status: http.StatusNotFound,
+		})
+		return
+	}
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	reason := "user_revoked"
+	isAdmin := false
+	if p.Type != rbac.SubjectUser || p.ID != owner {
+		if !s.authorize(w, r, rbac.ActionIAMWrite, platformTarget(r)) {
+			return
+		}
+		reason = "admin_revoked"
+		isAdmin = true
+	}
+	// Write-ahead: the decision row commits before the action. The rule
+	// snapshot rides only rows whose decision consulted rules (the admin
+	// path); an own-session revoke decided on ownership alone.
+	payload := mustJSON(map[string]any{"reason": reason})
+	if isAdmin {
+		payload = s.auditPayload(r.Context(), p, rbac.ActionIAMWrite, platformTarget(r), payload)
+	}
+	audit := &store.AuditEntry{
+		ActorType: p.Type, ActorID: p.ID,
+		Action: "session.revoke", ResourceType: "session", ResourceID: sessionID,
+		RequestID: httpx.RequestID(r),
+		Payload:   payload,
+	}
+	if err := s.st.Append(r.Context(), audit); err != nil && s.log != nil {
+		s.log.Warn("audit write-ahead failed", "action", "session.revoke", "err", err)
+	}
+	if _, err := s.st.RevokeSession(r.Context(), sessionID, reason); err != nil {
+		s.completeAudit(r.Context(), audit, "failure", err)
+		internal(w, r)
+		return
+	}
+	s.completeAudit(r.Context(), audit, "success", nil)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleSessionList is §5.2 GET /v1/auth/sessions: the calling principal's
+// own sessions, newest-first. Service accounts hold no sessions
+// (iam.sessions is user-scoped) — the honest answer is an empty list.
+func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
+	p, ok := principalOf(r)
+	if !ok {
+		s.unauthenticated(w, r)
+		return
+	}
+	rows := []store.SessionRow{}
+	if p.Type == rbac.SubjectUser {
+		var err error
+		rows, err = s.st.ListUserSessions(r.Context(), p.ID)
+		if err != nil {
+			internal(w, r)
+			return
+		}
+	}
+	items := make([]sessionJSON, 0, len(rows))
+	for _, sess := range rows {
+		items = append(items, sessionJSON{
+			ID:              sess.ID,
+			Client:          sess.Client,
+			DeviceLabel:     sess.Device,
+			CreatedAt:       sess.CreatedAt,
+			LastRefreshedAt: sess.LastRefreshedAt,
+			ExpiresAt:       sess.ExpiresAt,
+		})
+	}
+	// A1: page plus a null cursor (§5.1 pagination lands later).
+	writeJSON(w, http.StatusOK, struct {
+		Items         []sessionJSON `json:"items"`
+		NextCursor    *string       `json:"nextCursor"`
+		TotalEstimate int           `json:"totalEstimate"`
+	}{Items: items, TotalEstimate: len(items)})
+}
+
+// isUUID guards the {sessionId} path value before any ::uuid cast — a
+// malformed id is a plain miss (404), never a 500.
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// handleBootstrapSession is §7.5: burn the one-time token and open the
+// platform-admin's first session, atomically.
+func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token       string  `json:"token"`
+		Client      string  `json:"client"`
+		DeviceLabel *string `json:"deviceLabel"`
+	}
+	if err := decodeJSON(r, &req); err != nil || req.Client != "cli" && req.Client != "console" {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid bootstrap request", Status: http.StatusBadRequest,
+		})
+		return
+	}
+	if !strings.HasPrefix(req.Token, BootstrapPrefix) {
+		s.unauthenticated(w, r)
+		return
+	}
+	refresh, refreshHash, err := auth.NewPrefixedToken(RefreshPrefix)
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	u, sess, err := s.st.BootstrapSession(r.Context(), auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
+	if errors.Is(err, store.ErrUnknownToken) {
+		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
+		return
+	}
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	s.writeSession(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh)
+}
+
+func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string) {
+	access, err := s.signer.Mint(userID, "user", sess.ID, time.Now())
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(sessionCreated{
+		AccessToken:  access,
+		RefreshToken: refresh,
+		TokenType:    "Bearer",
+		ExpiresAt:    sess.ExpiresAt,
+		Principal:    principalJSON{Type: "user", ID: userID, DisplayName: displayName, Email: email},
+	})
+}
+
+func internal(w http.ResponseWriter, r *http.Request) {
+	httpx.WriteProblem(w, r, httpx.Problem{
+		Type: "internal", Title: "Internal error", Status: http.StatusInternalServerError,
+	})
+}

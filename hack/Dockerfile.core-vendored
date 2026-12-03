@@ -1,0 +1,23 @@
+# Vendored-context dev-roll image for weftplane-core, driven by
+# hack/build-core-roll.sh. NOT a CI target: release.yml builds ./Dockerfile
+# (root) only and ci.yml has no docker-build job — the distinct name keeps
+# it that way.
+#
+# vendor/ ships in the build context: the operator is a private direct dep
+# since C-3 and the builder container has no git, so the build must never
+# resolve modules from the network (GOFLAGS=-mod=vendor below).
+FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY vendor/ vendor/
+COPY cmd/ cmd/
+COPY internal/ internal/
+RUN CGO_ENABLED=0 GOFLAGS=-mod=vendor go build -trimpath -ldflags='-s -w' -o /out/weftplane-core ./cmd/core
+COPY ca.crt /tmp/ca.crt
+RUN cat /tmp/ca.crt >> /etc/ssl/certs/ca-certificates.crt && mkdir -p /out/ssl/certs && cp /etc/ssl/certs/ca-certificates.crt /out/ssl/certs/
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+COPY --from=build /out/weftplane-core /weftplane-core
+COPY --from=build /out/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+EXPOSE 8081
+USER nonroot:nonroot
+ENTRYPOINT ["/weftplane-core"]

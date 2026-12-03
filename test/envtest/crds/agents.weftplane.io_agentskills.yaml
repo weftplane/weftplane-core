@@ -1,0 +1,229 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: agentskills.agents.weftplane.io
+spec:
+  group: agents.weftplane.io
+  names:
+    kind: AgentSkill
+    listKind: AgentSkillList
+    plural: agentskills
+    singular: agentskill
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.resolvedDigest
+      name: Source
+      type: string
+    - jsonPath: .spec.requiredTools[*]
+      name: Tools
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AgentSkill is a reusable skill attachable to agents (§4.4). Skills are never
+          deployed standalone; they are compiled into agents (kagent ArtifactSource.oci).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: 'AgentSkillSpec is a reusable skill: procedure + examples
+              + required tools (§4.4).'
+            properties:
+              description:
+                type: string
+              parameters:
+                items:
+                  description: ParameterDef declares a named input; plain metadata,
+                    never values (§4.4).
+                  properties:
+                    description:
+                      type: string
+                    name:
+                      maxLength: 255
+                      type: string
+                    required:
+                      type: boolean
+                    type:
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              requiredTools:
+                description: RequiredTools are tool names or MCPArtifact names.
+                items:
+                  type: string
+                type: array
+              source:
+                description: AgentSkillSource is exactly one of inline | artifact
+                  (CEL).
+                properties:
+                  artifact:
+                    description: |-
+                      ArtifactRef pins an OCI artifact by digest (§4.9). Channels resolve at write
+                      time, never at runtime (§5.4); the digest is the only authoritative reference.
+                    properties:
+                      digest:
+                        description: Digest is the immutable pin; enforced to sha256
+                          form everywhere it appears.
+                        pattern: ^sha256:[a-f0-9]{64}$
+                        type: string
+                      path:
+                        description: |-
+                          Path is layer-relative; traversal is rejected (§4.4). The pattern encodes
+                          "no '..' substring" in RE2 (a CEL contains() rule exceeds the apiserver cost
+                          budget on unbounded strings); MaxLength bounds the string for cost estimation.
+                        maxLength: 512
+                        pattern: ^([^.]|\.[^.])*$
+                        type: string
+                      repository:
+                        description: |-
+                          Repository is `<registry-host>/<path>` validated against the OCI distribution
+                          grammar (lowercase alphanumerics; separators . _ __ - between runs; no tag/digest
+                          suffix — the pin lives in Digest). Registries with non-standard ports are not
+                          representable in v1alpha1.
+                        maxLength: 255
+                        pattern: ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$
+                        type: string
+                      version:
+                        description: Version is informational only; the digest is
+                          authoritative.
+                        maxLength: 128
+                        type: string
+                    required:
+                    - digest
+                    - repository
+                    type: object
+                  inline:
+                    description: InlineSkill is the procedure + examples form of an
+                      AgentSkill (§4.4).
+                    properties:
+                      examples:
+                        items:
+                          type: string
+                        maxItems: 20
+                        type: array
+                      procedure:
+                        type: string
+                    required:
+                    - procedure
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: exactly one of inline, artifact is required
+                  rule: '[(has(self.inline)), (has(self.artifact))].filter(e, e).size()
+                    == 1'
+            required:
+            - source
+            type: object
+          status:
+            description: AgentSkillStatus is validation + resolution state (§4.4).
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              decisionId:
+                description: |-
+                  DecisionID mirrors the agents.weftplane.io/decision-id annotation that
+                  Gate's controller writes post-admission (§4.0). The Operator copies it
+                  into status and never sets the annotation itself; absent annotation
+                  means no gate decision is recorded.
+                maxLength: 255
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is set on every status write (§4.0).
+                format: int64
+                type: integer
+              resolvedDigest:
+                description: ResolvedDigest equals spec.source.artifact.digest when
+                  applicable.
+                type: string
+            required:
+            - observedGeneration
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

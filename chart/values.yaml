@@ -1,0 +1,135 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/weftplane/weftplane-core
+  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Ops port hosting /healthz and /readyz (docs/design-core.md §9).
+containerPort: 8081
+
+# Internal ConnectRPC listener (weftplane.core.v1, §3.3): gate dials this
+# port with the sa/gate client certificate (peer identity is the caller).
+internalPort: 9443
+
+service:
+  type: ClusterIP
+  port: 8081
+
+tls:
+  # Internal-listener materials from one Secret: the server cert/key and
+  # the CA bundle that pins the sa/gate client (required-and-verified).
+  # Unset = plaintext internal listener (dev only; fails fast in-cluster).
+  existingSecret: ""
+  certKey: tls.crt
+  keyKey: tls.key
+  clientCAKey: ca.crt
+  # The sa/gate subject pin: the verified peer certificate's CommonName
+  # must match (post-handshake check). Expected peer CommonName; the
+  # chart-issued sa/gate cert uses CN sa/gate. When the mTLS secret is
+  # configured, an empty value DEFAULTS to the sa/gate pin — a client CA
+  # without a subject pin accepts any certificate the CA signed. Set a
+  # different CN to pin a custom client identity.
+  clientIdentity: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+
+# Cluster access: the AgentRelease/AgentDefinition CRUD gateway and
+# the §7.9 policy watch (VWC list) need a ServiceAccount with RBAC. Disable
+# only for dev runs without a cluster (endpoints degrade to explicit 503s).
+rbac:
+  create: true
+  serviceAccountName: ""
+
+config:
+  # Spoke endpoints (internal clients). Empty disables the corresponding
+  # surface: the artifact proxy answers 503 registry-unavailable, the deploy
+  # pre-check records unavailable (advisory per §6.4).
+  # registryURL is REQUIRED for chart installs: the server
+  # fails fast at startup when running in-cluster without it.
+  # gateURL must be gate's ADMISSION surface (§7.2: the 9443 listener that
+  # serves POST /v1/eval) — NOT its ops port (healthz/readyz only; an eval
+  # there 404s). Unset or unreachable = advisory pre-check records
+  # unavailable and proceeds (§6.4; admission stays authoritative).
+  registryURL: "" # CORE_REGISTRY_URL
+  gateURL: "" # CORE_GATE_URL — gate admission :9443, not ops :8081
+
+  # fleetURL arms the Fleet relay (desired-state projector +
+  # StatusIngest fan-in): Fleet's 9443 internal surface. Unset = relay
+  # disabled (dev has no Fleet); the channel material
+  # (CORE_FLEET_CLIENT_CERT/KEY/CA) rides extraEnvSecrets like the gate
+  # client cert, and in-cluster plaintext is a startup error.
+  fleetURL: "" # CORE_FLEET_URL
+
+  # §6.1 relying party. Empty leaves the ID-token exchange at 503
+  # oidc-unconfigured (bootstrap/API-token auth still work).
+  idpIssuer: "" # CORE_IDP_ISSUER
+  idpAudience: weftplane-core # CORE_IDP_AUDIENCE
+
+  # Standalone mode: set "false" to bypass the
+  # enforcement gate (operator's explicit choice; the watcher still probes).
+  policyEnforced: "" # POLICY_ENFORCED
+
+  # §7.4 client-IP derivation for the auth-class buckets: set to the number
+  # of trusted proxies in front of Core (ingress installs: 1 — the default
+  # proxy hop). 0 uses the socket peer (direct exposure only).
+  #
+  # Mandated proxy convention: the trusted chain must deliver
+  # X-Forwarded-For with EXACTLY one entry per trusted hop, client IP
+  # leftmost — append mode (proxy_add_x_forwarded_for, ALB: each proxy
+  # appends its peer) or overwrite mode (the edge rewrites the header to
+  # the client it saw). Core validates the count strictly and requires the
+  # selected entry to parse as an IP: a junk-prefixed, truncated, or
+  # pass-through header falls back to the socket peer, so a spoofed header
+  # can never rotate the auth bucket key.
+  trustedProxyHops: 0 # WEFT_TRUSTED_PROXY_HOPS
+
+database:
+  # DATABASE_URL from a Secret (ESO-managed; never a plain value).
+  existingSecret: weftplane-core-db
+  secretKey: url
+
+bootstrap:
+  # §7.5 first-run admin. DEFAULT: on a fresh install Core
+  # mints a 256-bit wfp_boot_ token (single-use, 24h TTL, hash-only in the
+  # DB) and writes the plaintext ONLY to the weftplane-core-bootstrap
+  # Secret in its own namespace — never to logs or events. The chart does
+  # NOT pre-create that Secret (helm upgrade would clobber Core's patch);
+  # Core creates it, and the -bootstrap Role pins every non-create verb to
+  # its name. Retrieve: kubectl get secret weftplane-core-bootstrap -o
+  # jsonpath='{.data.token}' | base64 -d.
+  #
+  # GITOPS ALTERNATIVE: set existingSecret to stage
+  # WEFT_BOOTSTRAP_TOKEN from YOUR Secret (secretKeyRef only — never a
+  # plaintext value or plain env). Same single-use burn semantics.
+  existingSecret: ""
+  secretKey: token
+
+signing:
+  # §7.2 key set from a Secret: pem = the active ES256 signer (PEM), kid =
+  # its key id. Rotation-overlap verification keys ride extraEnvSecrets.
+  existingSecret: weftplane-core-signing
+  pemKey: pem
+  kidKey: kid
+
+# Additional secrets exploded as env vars — rotation-overlap verification
+# keys (§7.2) use this: a Secret whose keys are named CORE_VERIFY_PEM_<kid>.
+extraEnvSecrets: []
+
+# The sandbox system namespace Core writes SandboxRuns and run lease
+# Secrets into (kube.SandboxSystemNamespace — hardcoded weftplane-system);
+# the namespaced sandbox Role must live in the same namespace.
+sandbox:
+  systemNamespace: weftplane-system

@@ -1,0 +1,129 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The operator api package is a private direct dependency: module fetches
+# under github.com/weftplane/* bypass the sumdb (GOPRIVATE) and authenticate
+# via the scoped WEFTPLANE_MODULES_TOKEN (Contents:Read on weftplane-operator
+# only, 90-day expiry — rotation family) through the insteadOf rule in the
+# go jobs. An absent token soft-skips: builds not needing a private module
+# stay green; one that does fails loudly at the fetch.
+env:
+  GOPRIVATE: "github.com/weftplane/*"
+
+jobs:
+  commit-lint:
+    # Push only: PR checkouts are merge commits, which can never match (M-1).
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2 # push-side HEAD-only check (N-1); the dco job uses depth 0
+      - name: Lint latest commit (subject + DCO)
+        run: |
+          fail=0
+          subject="$(git log -1 --pretty=%s)"
+          echo "Latest commit subject: ${subject}"
+          printf '%s' "${subject}" | grep -Eq '^(feat|fix|docs|chore|refactor|test|ci|build|perf|revert)(\(.+\))?(!)?: .+' || {
+            echo "::error title=commit-lint::Subject does not follow Conventional Commits: $subject"
+            fail=1
+          }
+          printf '%s' "$(git log -1 --pretty=%b)" | grep -q '^Signed-off-by: ' || {
+            echo "::error title=commit-lint::Latest commit is missing a DCO sign-off (git commit -s)"
+            fail=1
+          }
+          exit $fail
+
+  dco:
+    # PR check: every non-merge commit in the PR must carry a Signed-off-by
+    # trailer, verified from git history (L-4).
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check DCO sign-offs
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          fail=0
+          for c in $(git log --no-merges --pretty=%H "origin/$BASE_REF..HEAD"); do
+            git show -s --format=%b "$c" | grep -q '^Signed-off-by: ' || {
+              echo "::error title=dco::Commit ${c} is missing a DCO sign-off (git commit -s)"
+              fail=1
+            }
+          done
+          exit $fail
+
+  go-build-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Configure private module access
+        env:
+          WEFTPLANE_MODULES_TOKEN: ${{ secrets.WEFTPLANE_MODULES_TOKEN }}
+        run: |
+          if [ -z "${WEFTPLANE_MODULES_TOKEN}" ]; then
+            echo "::notice title=private-modules::WEFTPLANE_MODULES_TOKEN unset: github.com/weftplane/* fetches would fail if this build needed one"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${WEFTPLANE_MODULES_TOKEN}@github.com/weftplane/".insteadOf "https://github.com/weftplane/"
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        # -v: per-test lines make the testcontainers-PG suite's PASS/SKIP
+        # visible in the log (a silent docker-less skip must not read green).
+        run: go test -v ./...
+
+  envtest:
+    # The real-apiserver drill (F4 CreateRelease paths + gateway CRUD, the
+    # §7.5 bootstrap legs) and the rest of the tagged build; the runners
+    # need docker for the PG testcontainer fixture (ubuntu-latest has it;
+    # skips stay visible via -v).
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Configure private module access
+        env:
+          WEFTPLANE_MODULES_TOKEN: ${{ secrets.WEFTPLANE_MODULES_TOKEN }}
+        run: |
+          if [ -z "${WEFTPLANE_MODULES_TOKEN}" ]; then
+            echo "::notice title=private-modules::WEFTPLANE_MODULES_TOKEN unset: github.com/weftplane/* fetches would fail if this build needed one"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${WEFTPLANE_MODULES_TOKEN}@github.com/weftplane/".insteadOf "https://github.com/weftplane/"
+      - name: Install envtest binaries
+        run: |
+          mkdir -p "$HOME/.envtest"
+          go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.0 --bin-dir "$HOME/.envtest" -p path > "$HOME/.envtest/assets-path"
+      - name: Integration tests
+        run: KUBEBUILDER_ASSETS="$(cat "$HOME/.envtest/assets-path")" go test -v -tags envtest ./internal/core/... ./cmd/core/... -count=1

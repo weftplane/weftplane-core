@@ -1,0 +1,154 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-core.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-core.selectorLabels" . | nindent 8 }}
+    spec:
+      {{- if .Values.rbac.create }}
+      serviceAccountName: {{ .Values.rbac.serviceAccountName | default (include "weftplane-core.fullname" .) }}
+      automountServiceAccountToken: true # C4 gateway + §7.9 watch talk to the apiserver
+      {{- else }}
+      automountServiceAccountToken: false # dev without a cluster: CR endpoints 503
+      {{- end }}
+      securityContext: # pod-level hardening (M-6); matches distroless nonroot UID/GID
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+              protocol: TCP
+            - name: internal
+              containerPort: {{ .Values.internalPort }}
+              protocol: TCP
+          env:
+            - name: PORT
+              value: {{ .Values.containerPort | quote }}
+            - name: CORE_INTERNAL_PORT
+              value: {{ .Values.internalPort | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "database.existingSecret is required" .Values.database.existingSecret }}
+                  key: {{ .Values.database.secretKey }}
+            {{- with .Values.signing.existingSecret }}
+            - name: CORE_SIGNING_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.signing.pemKey }}
+            - name: CORE_SIGNING_KID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.signing.kidKey }}
+            {{- end }}
+            {{- with .Values.config.registryURL }}
+            - name: CORE_REGISTRY_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.gateURL }}
+            - name: CORE_GATE_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.fleetURL }}
+            - name: CORE_FLEET_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.config.idpIssuer }}
+            - name: CORE_IDP_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            - name: CORE_IDP_AUDIENCE
+              value: {{ .Values.config.idpAudience | quote }}
+            {{- with .Values.config.policyEnforced }}
+            - name: POLICY_ENFORCED
+              value: {{ . | quote }}
+            {{- end }}
+            - name: WEFT_TRUSTED_PROXY_HOPS
+              value: {{ .Values.config.trustedProxyHops | default 0 | quote }}
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- with .Values.bootstrap.existingSecret }}
+            # The GitOps alternative to §7.5 auto-mint — a
+            # secretKeyRef, NEVER a plaintext value. The staged token keeps
+            # its single-use burn semantics; restarts with the same Secret
+            # value are a no-op (no second row under token_hash UNIQUE).
+            - name: WEFT_BOOTSTRAP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.bootstrap.secretKey }}
+            {{- end }}
+            {{- with .Values.tls.existingSecret }}
+            - name: CORE_TLS_CERT
+              value: /etc/weftplane/tls/{{ $.Values.tls.certKey }}
+            - name: CORE_TLS_KEY
+              value: /etc/weftplane/tls/{{ $.Values.tls.keyKey }}
+            - name: CORE_CLIENT_CA
+              value: /etc/weftplane/tls/{{ $.Values.tls.clientCAKey }}
+            {{- end }}
+            {{- if .Values.tls.existingSecret }}
+            - name: CORE_CLIENT_IDENTITY
+              value: {{ .Values.tls.clientIdentity | default "sa/gate" | quote }}
+            {{- else if .Values.tls.clientIdentity }}
+            - name: CORE_CLIENT_IDENTITY
+              value: {{ .Values.tls.clientIdentity | quote }}
+            {{- end }}
+          {{- with .Values.extraEnvSecrets }}
+          envFrom:
+            {{- range . }}
+            - secretRef:
+                name: {{ . }}
+            {{- end }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: http
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: http
+          {{- with .Values.tls.existingSecret }}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/weftplane/tls
+              readOnly: true
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      {{- with .Values.tls.existingSecret }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ . }}
+      {{- end }}

@@ -1,0 +1,69 @@
+# weftplane-core — v1.0.0
+
+The Weftplane control plane: C1 REST API, identity and RBAC, deploy
+orchestration, and the C7 control-stream hub.
+
+## Added
+
+- C1 REST API: workspaces, releases, AgentDefinitions, artifact search/resolve
+  and pull-credentials proxying, artifact proxy legs, and the §5.2
+  management routes (28 operations).
+- Identity: OIDC token exchange with rotating refresh tokens, bootstrap
+  tokens, session revoke (`DELETE /v1/auth/sessions/{id}`), whoami, and the
+  §6.2 RBAC evaluator (deny > allow > default-deny with scope containment).
+- §7.5 bootstrap delivery (D-core-13): on a fresh install Core mints a
+  single-use 24h admin token (`wfp_boot_`) and writes the plaintext only to
+  the `weftplane-core-bootstrap` Secret — never to logs or events;
+  GitOps installs stage `WEFT_BOOTSTRAP_TOKEN` via a chart Secret
+  reference with the same burn semantics.
+- Deploy orchestration (F4): Registry resolve + Gate pre-check sequenced
+  server-side; park-on-require-approval; evaluated `policySetHash` recorded
+  on release decision rows.
+- C7 control-stream hub: proto v1, internal `:9443` listener with optional
+  mTLS, chunked payload carriers, and the fleet desired-state projector with
+  StatusIngest fan-in.
+- Approval proxy over verified-peer mTLS; gate-event ingest on the internal
+  listener.
+- Audit: write-ahead hash chain, keyset-paged replay, and a self-serve
+  workspace audit query surface.
+- §7.4 rate limiting: per-pod token buckets with `RateLimit-*` /
+  `Retry-After` headers.
+- §7.9 enforcement self-check: `PolicyEnforced` condition +
+  `core_policy_admission_present` metric; 503 when enforcement is absent.
+- MCP deploy semantic (caller-supplied source) and MCP ref-pattern mirrors.
+
+## Fixed
+
+- JWKS refresh cycles are gated on cache staleness; known kids are served
+  stale inside the refetch quiet window instead of erroring.
+- Auth-class rate-limit evasion is closed: body-credential POSTs are
+  always charged to the auth bucket (a bearer header no longer skips
+  the charge), OIDC/JWKS discovery fetches are throttled per quiet
+  window, and the auth bucket is spent before the api-token store
+  probe. Release label keys under `weftplane.io` / `kubernetes.io` /
+  `k8s.io` are rejected with 422 so callers cannot forge
+  controller-trusted semantics.
+- The release image build copies `go.sum` and fetches the private operator
+  module via a secret-mounted token.
+- Bootstrap Secret creation survives a create-race with concurrent
+  replicas; expired env-staged bootstrap tokens warn at use.
+- Audit-chain UUIDv7 ordering is now monotonic within the same millisecond.
+- Desired-state watermark only advances on real rows and never moves
+  backward; non-applied revisions are redelivered; ack outcomes are bounded
+  at the write path.
+- Transient desired-state sends are retried in-connection; release history
+  is bounded by the CR's annotation budget.
+- Store error details no longer leak onto the hub wire; wire errors carry
+  safe summaries only.
+- The server refuses to boot TLS without a client trust anchor and refuses
+  sanitized applied-mint requests.
+- Re-publishing an existing release name creates a new revision instead of
+  failing; artifact version/repository is bounded at decode.
+- JWKS emits fixed-width P-256 coordinates.
+- `keep-days` env is clamped to [1, 3650].
+
+## Security
+
+- Bearer authentication (§7.1), ES256 access tokens with token hashing,
+  strict `X-Forwarded-For` hop counting, and a dedicated mTLS internal
+  listener for component traffic.

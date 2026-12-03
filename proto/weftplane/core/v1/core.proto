@@ -1,0 +1,85 @@
+// Weftplane Core internal API for Gate (design-core §3.3, §5.5; design-gate
+// §3.3 input sources). Minimal surface by ruling: identity mapping
+// (D-core-17, iam.k8s_identity_mappings) and the workspace quota snapshot
+// (S3.5) — nothing speculative.
+//
+// Transport: served on Core :9443 (ConnectRPC), mTLS with the caller
+// pinned to sa/gate. Peer identity IS the caller: no forwarded-context
+// headers on this service. Gate treats every transport failure, timeout,
+// and non-OK code as input-unavailable and denies fail-closed (S-reg-1.1).
+//
+// D12 boundary: workspaces and roles are Core-derived facts. The gate
+// supplies only principals; Core re-derives and enforces the mapping —
+// a workspace claim that contradicts the principal's mapping is denied
+// server-side, never trusted from the request.
+syntax = "proto3";
+
+package weftplane.core.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Vendored from weftplane-gate 490df29 (source of truth until hub
+// adoption); the go_package is the only edit — package name and field
+// numbers FREEZE at adoption. Header comments are gate-authorial.
+option go_package = "github.com/weftplane/weftplane-core/internal/hub/hubv1;hubv1";
+
+service InternalService {
+  // ResolveIdentity maps a Kubernetes principal to its Weftplane identity
+  // (D-core-17). Unmapped principal => CodeNotFound.
+  rpc ResolveIdentity(ResolveIdentityRequest) returns (ResolveIdentityResponse);
+
+  // QuotaSnapshot serves the workspace quota snapshot (S3.5, §5.5). Core
+  // re-derives the principal's mapping and answers only when the request
+  // workspace agrees (mismatch => CodePermissionDenied); an unknown kind
+  // or unmapped principal => CodeNotFound. served_at is the snapshot
+  // instant; staleness is gate-computed against the 60 s bound (§5.5).
+  rpc QuotaSnapshot(QuotaSnapshotRequest) returns (QuotaSnapshotResponse);
+}
+
+message ResolveIdentityRequest {
+  // The principal exactly as presented on the admission/eval request
+  // (k8s username, e.g. "system:serviceaccount:acme:ci-bot" or "alice").
+  string principal = 1;
+}
+
+message ResolveIdentityResponse {
+  Identity identity = 1;
+}
+
+message Identity {
+  // Weftplane principal id (ULID) the k8s principal maps to.
+  string principal = 1;
+  // Workspace id of the mapping (D-core-17); the S2.6 namespacing key.
+  string workspace = 2;
+  // Core-computed EffectiveRole (D12). Authoritative: the gate never
+  // derives or forwards roles on a principal's behalf.
+  string effective_role = 3;
+  // Echo of ResolveIdentityRequest.principal. The client verifies it
+  // matches the request (audit-row integrity, 3b LOW-3): a mismatched
+  // echo refuses the answer. Core serves it at the hub milestone; until
+  // then the check is absent, not wrong.
+  string requested_principal = 4;
+}
+
+message QuotaSnapshotRequest {
+  // The principal whose mapping Core re-derives (D12 enforcement).
+  string principal = 1;
+  // The workspace from the principal's ResolveIdentity answer. Must match
+  // Core's own derivation.
+  string workspace = 2;
+  // Quota dimension, e.g. "releases" (§5.5).
+  string kind = 3;
+}
+
+message QuotaSnapshotResponse {
+  QuotaSnapshot quota = 1;
+}
+
+message QuotaSnapshot {
+  string workspace = 1;
+  string kind = 2;
+  int32 max = 3;
+  int32 used = 4;
+  // Instant the snapshot was taken (not the response time).
+  google.protobuf.Timestamp served_at = 5;
+}

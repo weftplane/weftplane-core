@@ -1,0 +1,127 @@
+// Weftplane Gate approval workflow service (design-gate §5.6, C6).
+//
+// Consumed by Core only (Core proxies POST /v1/approvals/{id}/decision and
+// GET /v1/approvals for Console/CLI — design-core §5.2); Gate never accepts
+// end-user REST. Core asserts the human principal; Gate re-verifies it at
+// decide time (S3.3/S-core-2.2 — service accounts can never decide, S3.11).
+// Field names follow the §4.1 gate.approvals schema; protojson camelCase is
+// the wire contract.
+//
+// Canonical home: weftplane-gate (frozen at d165410). Vendored here
+// byte-identical except go_package — any gate-side change re-vendors.
+syntax = "proto3";
+
+package weftplane.gate.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/weftplane/weftplane-core/internal/gatev1;gatev1";
+
+service ApprovalService {
+  // Inbox for Console/CLI: filter by status/workspace/subject, D2 pagination.
+  rpc ListApprovals(ListApprovalsRequest) returns (ListApprovalsResponse);
+  // Detail incl. the bound decision + change digest. Snapshots never
+  // contain secret values (D10).
+  rpc GetApproval(GetApprovalRequest) returns (Approval);
+  // One decision on a pending approval (approve | deny with note). Enforces
+  // the §5.6 binding invariants; refusals are CodeFailedPrecondition with
+  // the invariant name.
+  //
+  // Trust model: the deciding principal is the Core-proxy-authenticated
+  // identity forwarded in the X-Weftplane-Actor-Id header — NEVER a request
+  // field (a body principal would let any 9443 caller decide as anyone).
+  // The sweeper that expires pending approvals is internal to Gate
+  // (§5.6 "internal sweeper") and deliberately has no RPC here.
+  rpc DecideApproval(DecideApprovalRequest) returns (Approval);
+}
+
+// ApproverRef names one required approver: a user or a group. Group
+// expansion happens at decide time against Core IAM (membership at that
+// moment); delegation is not supported in v0.x (OQ-gate-08) — use groups.
+message ApproverRef {
+  string type = 1; // "user" | "group"
+  string id = 2;
+}
+
+// DecisionRecord is one recorded decision; quorum (approvals_required > 1)
+// counts distinct principals, and decided_by maps to the final record.
+message DecisionRecord {
+  string by = 1;
+  google.protobuf.Timestamp at = 2;
+  string decision = 3; // "approve" | "deny"
+  string note = 4;
+  repeated string via_groups = 5;
+}
+
+// Approval mirrors the §4.1 gate.approvals row. change_digest is the
+// canonical-JSON sha256 of the object as evaluated — a decide against a
+// moved generation refuses superseded and voids the approval (invariant 1).
+message Approval {
+  string id = 1;
+  string decision_id = 2;
+  string change_digest = 3;
+  string subject_kind = 4;
+  string subject_ns = 5;
+  string subject_name = 6;
+  // The evaluation's workspace (§5.6 ListApprovals filter); the §4.1 table
+  // gains the column when persistence lands.
+  string workspace = 19;
+  string requested_by = 7;
+  repeated ApproverRef required_approvers = 8;
+  int32 approvals_required = 9;
+  string status = 10; // pending | approved | denied | expired | void
+  google.protobuf.Timestamp expires_at = 11;
+  string decided_by = 12;
+  google.protobuf.Timestamp decided_at = 13;
+  string note = 14;
+  string void_reason = 15;
+  repeated DecisionRecord decisions = 16;
+  google.protobuf.Timestamp created_at = 17;
+  // The snapshotted object as evaluated (D10: never contains secret
+  // values); present only where the creation path stored one.
+  google.protobuf.Value snapshotted_object = 18;
+}
+
+message ListApprovalsRequest {
+  // Optional filters; empty string / unset subject means "any".
+  string status = 1;
+  string workspace = 2;
+  Subject subject = 3;
+  int32 page_size = 4;
+  string page_token = 5;
+}
+
+message Subject {
+  string kind = 1;
+  string ns = 2;
+  string name = 3;
+}
+
+message ListApprovalsResponse {
+  repeated Approval approvals = 1;
+  string next_page_token = 2;
+}
+
+message GetApprovalRequest {
+  string id = 1;
+}
+
+message DecideApprovalRequest {
+  string approval_id = 1;
+  // Reserved 2 (principal) and 3 (current_change_digest): both were wire
+  // fields and are now derived server-side — the principal comes from the
+  // Core-proxy-authenticated identity header, and the digest is computed
+  // by Gate from the live object below. Client-supplied values for either
+  // would let any 9443 caller decide as another principal or void any
+  // approval by asserting a moved generation (review F2).
+  reserved 2, 3;
+  string decision = 4; // "approve" | "deny"
+  string note = 5;
+  // The object AS IT STANDS at decide time, supplied by Core from its live
+  // store. Gate derives the canonical-JSON sha256 itself and compares it
+  // with the bound change_digest: a mismatch voids the approval and
+  // refuses superseded (invariant 1 — the writer re-applies to
+  // re-trigger). Never trust a client-computed digest.
+  google.protobuf.Value object = 6;
+}

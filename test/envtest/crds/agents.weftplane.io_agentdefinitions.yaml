@@ -1,0 +1,418 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: agentdefinitions.agents.weftplane.io
+spec:
+  group: agents.weftplane.io
+  names:
+    kind: AgentDefinition
+    listKind: AgentDefinitionList
+    plural: agentdefinitions
+    singular: agentdefinition
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.runtime.adapter
+      name: Adapter
+      type: string
+    - jsonPath: .spec.modelProfile.model
+      name: Model
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AgentDefinition is the identity half of an agent: model profile, instructions,
+          tool/skill/prompt references, sub-agents, and I/O schemas (§4.1). An AgentRelease
+          either references a registry bundle embedding this shape or an AgentDefinition overlay.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AgentDefinitionSpec is the declarative shape of an agent — the identity half;
+              AgentRelease is the deployment half (§4.1). List caps (tools/skills <= 50,
+              prompts/subAgents <= 20, kagent parity) are structural MaxItems, not CEL.
+            properties:
+              description:
+                type: string
+              inputSchema:
+                description: |-
+                  InputSchema and OutputSchema are JSON Schemas. RawExtension is the
+                  controller-tools-recognized free-form type (x-kubernetes-preserve-unknown-fields);
+                  apiextensions.JSON is not (plain interface{} in k8s v0.37).
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              instructions:
+                description: Instructions is the system-prompt source; exactly one
+                  of the three sources (CEL).
+                properties:
+                  artifactRef:
+                    description: |-
+                      ArtifactRef pins an OCI artifact by digest (§4.9). Channels resolve at write
+                      time, never at runtime (§5.4); the digest is the only authoritative reference.
+                    properties:
+                      digest:
+                        description: Digest is the immutable pin; enforced to sha256
+                          form everywhere it appears.
+                        pattern: ^sha256:[a-f0-9]{64}$
+                        type: string
+                      path:
+                        description: |-
+                          Path is layer-relative; traversal is rejected (§4.4). The pattern encodes
+                          "no '..' substring" in RE2 (a CEL contains() rule exceeds the apiserver cost
+                          budget on unbounded strings); MaxLength bounds the string for cost estimation.
+                        maxLength: 512
+                        pattern: ^([^.]|\.[^.])*$
+                        type: string
+                      repository:
+                        description: |-
+                          Repository is `<registry-host>/<path>` validated against the OCI distribution
+                          grammar (lowercase alphanumerics; separators . _ __ - between runs; no tag/digest
+                          suffix — the pin lives in Digest). Registries with non-standard ports are not
+                          representable in v1alpha1.
+                        maxLength: 255
+                        pattern: ^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$
+                        type: string
+                      version:
+                        description: Version is informational only; the digest is
+                          authoritative.
+                        maxLength: 128
+                        type: string
+                    required:
+                    - digest
+                    - repository
+                    type: object
+                  configMapRef:
+                    description: ConfigMapKeyRef targets a key of a ConfigMap in the
+                      same namespace.
+                    properties:
+                      key:
+                        description: Key is a ConfigMap key (k8s key charset).
+                        maxLength: 253
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                      name:
+                        description: Name is a DNS-1123 subdomain (ConfigMap name).
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  inline:
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: exactly one of inline, configMapRef, artifactRef is required
+                  rule: '[(has(self.inline)), (has(self.configMapRef)), (has(self.artifactRef))].filter(e,
+                    e).size() == 1'
+              modelProfile:
+                description: ModelProfile selects the model provider and parameters
+                  (§4.1).
+                properties:
+                  apiKeySecretRef:
+                    description: APIKeySecretRef is required unless Provider is "Gateway"
+                      (key held by the Gateway, D10).
+                    properties:
+                      key:
+                        description: Key is a Secret key (k8s key charset).
+                        maxLength: 253
+                        pattern: ^[-._a-zA-Z0-9]+$
+                        type: string
+                      name:
+                        description: Name is a DNS-1123 subdomain (Secret name).
+                        maxLength: 253
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                        type: string
+                    required:
+                    - key
+                    - name
+                    type: object
+                  baseUrl:
+                    description: BaseURL is a self-hosted or gateway endpoint; never
+                      a secret.
+                    maxLength: 2048
+                    type: string
+                  model:
+                    maxLength: 255
+                    type: string
+                  parameters:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      Parameters are plain data only (D10); self is the map, macros iterate its keys.
+                      MaxProperties bounds the CEL cost of the key predicate (apiserver budget).
+                    maxProperties: 64
+                    type: object
+                    x-kubernetes-validations:
+                    - message: parameters must not contain secret-shaped keys (D10)
+                      rule: self.all(k, !k.lowerAscii().matches('(^|[_-])(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|access[_-]?key)([_-]|$)'))
+                  provider:
+                    description: 'Provider is an open string (D-op-05): OpenAI|Anthropic|AzureOpenAI|Gemini|Bedrock|Ollama|Gateway
+                      and future ones; adapters fail closed on unmapped values.'
+                    maxLength: 64
+                    type: string
+                required:
+                - model
+                - provider
+                type: object
+                x-kubernetes-validations:
+                - message: apiKeySecretRef is required unless provider is Gateway
+                  rule: self.provider == 'Gateway' || has(self.apiKeySecretRef)
+              outputSchema:
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              prompts:
+                items:
+                  description: |-
+                    PinnedRef nests an ObjectDigestRef under a "ref" key — the on-wire shape of
+                    AgentDefinition.spec.skills/prompts items (§4.1).
+                  properties:
+                    ref:
+                      description: ObjectDigestRef names a same-namespace object plus
+                        its pinned digest.
+                      properties:
+                        digest:
+                          description: Digest is the pinned digest of the referenced
+                            object's artifact.
+                          pattern: ^sha256:[a-f0-9]{64}$
+                          type: string
+                        name:
+                          description: Name is a DNS-1123 subdomain.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - digest
+                      - name
+                      type: object
+                  required:
+                  - ref
+                  type: object
+                maxItems: 20
+                type: array
+              runtime:
+                description: AgentDefinitionRuntime selects the rendering adapter
+                  (§4.1).
+                properties:
+                  adapter:
+                    default: kagent
+                    description: Adapter defaults to kagent; custom-agent selects
+                      the fallback adapter.
+                    enum:
+                    - kagent
+                    - custom-agent
+                    type: string
+                type: object
+              skills:
+                description: |-
+                  Skills and Prompts items cross-check the named object's digest at reconcile
+                  time — a cross-object check, so it lives in the webhook/controller, not CEL.
+                items:
+                  description: |-
+                    PinnedRef nests an ObjectDigestRef under a "ref" key — the on-wire shape of
+                    AgentDefinition.spec.skills/prompts items (§4.1).
+                  properties:
+                    ref:
+                      description: ObjectDigestRef names a same-namespace object plus
+                        its pinned digest.
+                      properties:
+                        digest:
+                          description: Digest is the pinned digest of the referenced
+                            object's artifact.
+                          pattern: ^sha256:[a-f0-9]{64}$
+                          type: string
+                        name:
+                          description: Name is a DNS-1123 subdomain.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - digest
+                      - name
+                      type: object
+                  required:
+                  - ref
+                  type: object
+                maxItems: 50
+                type: array
+              subAgents:
+                items:
+                  description: SubAgentRef names an AgentDefinition in the same namespace
+                    (§4.1).
+                  properties:
+                    name:
+                      description: Name is a DNS-1123 subdomain.
+                      maxLength: 253
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 20
+                type: array
+              tools:
+                items:
+                  description: ToolRef references an MCPArtifact in the same namespace
+                    with an optional tool allowlist.
+                  properties:
+                    mcpRef:
+                      description: LocalObjectRef names an object in the same namespace.
+                      properties:
+                        name:
+                          description: Name is a DNS-1123 subdomain.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    tools:
+                      description: |-
+                        Tools is an allowlist; the subset check against the MCPArtifact is a
+                        validating-webhook referential check (§3.4), not in-schema CEL.
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - mcpRef
+                  type: object
+                maxItems: 50
+                type: array
+            required:
+            - instructions
+            - modelProfile
+            type: object
+          status:
+            description: |-
+              AgentDefinitionStatus is validation + resolution state; the agentrelease-controller
+              consumes resolved definitions (§3.2).
+            properties:
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              decisionId:
+                description: |-
+                  DecisionID mirrors the agents.weftplane.io/decision-id annotation that
+                  Gate's controller writes post-admission (§4.0). The Operator copies it
+                  into status and never sets the annotation itself; absent annotation
+                  means no gate decision is recorded.
+                maxLength: 255
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is set on every status write (§4.0).
+                format: int64
+                type: integer
+              resolvedRefs:
+                items:
+                  description: ResolvedRef records a reference resolved at last reconcile
+                    (§4.1 status).
+                  properties:
+                    digest:
+                      pattern: ^sha256:[a-f0-9]{64}$
+                      type: string
+                    kind:
+                      maxLength: 253
+                      type: string
+                    name:
+                      maxLength: 253
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                type: array
+            required:
+            - observedGeneration
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: an AgentDefinition may not reference itself (D-op-11; deeper cycles
+            are a webhook graph check)
+          rule: '!has(self.spec.subAgents) || !self.spec.subAgents.exists(s, s.name
+            == self.metadata.name)'
+    served: true
+    storage: true
+    subresources:
+      status: {}

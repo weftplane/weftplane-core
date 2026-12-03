@@ -1,0 +1,141 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: agentworkflows.agents.weftplane.io
+spec:
+  group: agents.weftplane.io
+  names:
+    kind: AgentWorkflow
+    listKind: AgentWorkflowList
+    plural: agentworkflows
+    singular: agentworkflow
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          AgentWorkflow is specified but NOT implemented in v0.x (§4.8, NG5): CRs are
+          accepted and inert — no controller reconciles them, and absence of status means
+          "not implemented". A future controller must not auto-execute pre-existing CRs:
+          execution requires an explicit agents.weftplane.io/workflow-ack: "true"
+          annotation set post-upgrade by a human (S-op-3.6).
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              AgentWorkflowSpec is the multi-agent DAG spec (§4.8). The dependsOn rule needs
+              steps and dependsOn bounds — the CRD admission static cost estimator charges
+              unbounded comprehensions at an astronomically worst case and rejects the rule.
+            properties:
+              steps:
+                description: Steps is the DAG; maxItems bounds the dependsOn rule
+                  static cost estimate.
+                items:
+                  description: WorkflowStep is one DAG node (§4.8).
+                  properties:
+                    agentRef:
+                      description: AgentRef is an AgentDefinition in the same namespace.
+                      properties:
+                        name:
+                          description: Name is a DNS-1123 subdomain.
+                          maxLength: 253
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    dependsOn:
+                      description: |-
+                        DependsOn references earlier steps only (CEL rule on AgentWorkflowSpec);
+                        maxItems and the item bound keep the rule static cost estimate inside the
+                        CRD admission budget.
+                      items:
+                        maxLength: 253
+                        type: string
+                      maxItems: 20
+                      type: array
+                    inputMapping:
+                      additionalProperties:
+                        type: string
+                      type: object
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    retry:
+                      description: WorkflowRetry is the per-step retry policy (§4.8).
+                      properties:
+                        backoff:
+                          type: string
+                        maxAttempts:
+                          format: int32
+                          minimum: 1
+                          type: integer
+                      required:
+                      - maxAttempts
+                      type: object
+                  required:
+                  - agentRef
+                  - name
+                  type: object
+                maxItems: 30
+                type: array
+              timeout:
+                type: string
+              triggers:
+                items:
+                  description: WorkflowTrigger is manual | event (§4.8).
+                  properties:
+                    event:
+                      description: Event is the event name when Type is event.
+                      type: string
+                    type:
+                      description: Type is manual | event.
+                      enum:
+                      - manual
+                      - event
+                      type: string
+                  required:
+                  - type
+                  type: object
+                type: array
+            required:
+            - steps
+            type: object
+            x-kubernetes-validations:
+            - message: dependsOn must reference earlier steps only (design-operator.md
+                §4.8)
+              rule: '!has(self.steps) || self.steps.all(s, !has(s.dependsOn) || s.dependsOn.all(d,
+                self.steps.exists(t, t.name == d && self.steps.indexOf(t) < self.steps.indexOf(s))))'
+          status:
+            description: |-
+              Absent status is valid (§4.8): "not implemented" — an empty-object
+              required status would prune to nothing and make CRs uncreatable.
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

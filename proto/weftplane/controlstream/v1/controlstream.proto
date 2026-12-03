@@ -1,0 +1,261 @@
+// Weftplane C7 — Weft Agent registration + control-stream contract (v1).
+//
+// Transcribed VERBATIM from design-fleet.md §5 (normative text) — §5.1
+// transport/identity, §5.2 registration handshake, §5.3 message envelope
+// and sketch, §5.4 message catalog, §5.5 revision semantics, §5.6
+// back-pressure/reconnect/resume, §5.10 credential lifecycle. The proto is
+// the wire form; the doc section is the contract. Any needed change is a
+// ruling, not an edit (no contract forking).
+//
+// Transport: ConnectRPC bidirectional streaming over TLS on Core's hub
+// port 9443 (design-core.md §3.1, §9 — ingress TLS-passthrough so agent
+// client certs terminate at Core). One stream per agent; the stream
+// identity is the agent's client certificate. Identities (design-core.md
+// §7.3): services use sa/fleet; agents use agent/{cluster-id} — hub
+// methods only (identity-class partitioning, D-core-15).
+//
+// Envelope: every frame carries the platform CloudEvents 1.0 envelope
+// (D-09) as structured JSON (application/cloudevents+json) in
+// StreamFrame.envelope, with the D-core-04 versioning convention:
+// `wefteventversion` CloudEvents extension attribute, integer, major-only;
+// the hub sends only ≤ the agent's supportedWefteventversion (§5.2 rule 2).
+// Message catalog (§5.4): io.weftplane.fleet.desired_state, fleet.ack,
+// agent.status, agent.log_request, agent.log_chunk, agent.heartbeat,
+// agent.cert_renewal, agent.policy_snapshot, agent.audit_forward,
+// cluster.revoked (Core-owned, relayed), fleet.goaway, fleet.rollout_aborted.
+//
+// Revision semantics (§5.5): one monotonic uint64 counter per cluster,
+// starting at 1; the assigner is Fleet; Core appends to
+// events.agent_desired_state under PK (cluster_id, revision) and rejects
+// non-monotonic appends; the agent rejects revisions ≤ last applied
+// (ack outcome rejected:stale_revision); revision payloads are immutable
+// once appended. The Ack.outcome taxonomy is the contract Core's fan-in
+// and Fleet's wave gate consume: only "applied" advances
+// iam.clusters.last_acked_revision.
+//
+// Registration (§5.2): the bootstrap token rides TLS as a bearer credential
+// on the Register call metadata (never a proto field); the nonce is
+// client-generated and single-use; the response carries the issued client
+// cert (agent/{cluster-id}, 30 d, platform intermediate), the CA bundle,
+// hub config, and the cluster's revision watermark for the resume
+// handshake (§5.6 rule 4).
+syntax = "proto3";
+
+package weftplane.controlstream.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/weftplane/weftplane-core/internal/controlstream/controlstreamv1;controlstreamv1";
+
+// ControlStream is the C7 hub surface. Agent-facing methods only
+// (identity class agent/{cluster-id}); any service identity on these
+// methods is refused (D-core-15). Per-cluster authz (S1.3): an agent
+// authenticated as cluster X may receive desired state addressed only to
+// X and publish status only for X; any other frame is refused and
+// audited (denied+audited at the hub, per-message).
+service ControlStream {
+  // Register performs the §5.2 bootstrap handshake: validate+burn the
+  // one-time bootstrap token (hashed lookup, unexpired, unused), verify
+  // nonce freshness (anti-replay, S2.8), check the revocation list
+  // (D-core-19), issue the client cert, and return the resume watermark.
+  // The bearer token rides the call metadata (§5.2 step 2).
+  rpc Register(RegisterRequest) returns (RegisterResponse);
+
+  // Connect is the control stream: hub → agent desired state, agent → hub
+  // ack/status/logs/heartbeat. Resume (§5.6): on (re)connect the agent
+  // sends its durable watermark; the ring owner replays unacked revisions
+  // from events.agent_desired_state in revision order. Revocation is
+  // checked at connect and per message; a revoked cluster is cut with a
+  // revocation GOAWAY within 60 s (S2.8).
+  rpc Connect(stream StreamFrame) returns (stream StreamFrame);
+}
+
+// StreamFrame is the single frame type on the wire in both directions.
+message StreamFrame {
+  // CloudEvents 1.0 structured JSON envelope (application/cloudevents+json):
+  // type (§5.4 catalog), wefteventversion extension, source
+  // (/clusters/{cluster} agent frames | /fleet hub frames), subject (the
+  // resource ref), id (UUIDv7), time (RFC 3339).
+  google.protobuf.Struct envelope = 1;
+
+  oneof payload {
+    DesiredState desired_state = 2;    // hub → agent
+    Ack ack = 3;                       // agent → hub
+    StatusReport status = 4;           // agent → hub
+    LogChunk log_chunk = 5;            // agent → hub
+    LogRequest log_request = 6;        // hub → agent
+    Heartbeat heartbeat = 7;
+    CertRenewal cert_renewal = 8;      // hub → agent (§5.10)
+    Goaway goaway = 9;                 // hub → agent (rebalance/revocation)
+    PolicySnapshot policy_snapshot = 10; // hub → agent (§5.8, OQ-gate-03)
+    AuditForward audit_forward = 11;     // agent → hub (§5.8, OQ-gate-01)
+  }
+}
+
+// RegisterRequest is the §5.2 bootstrap handshake request.
+message RegisterRequest {
+  // Client-generated, single-use; reflected in the response (S2.8
+  // server-verified nonce — a replay with a burned token is refused and
+  // audited).
+  string nonce = 1;
+  string agent_version = 2;
+  // Declared string set (e.g., log-proxy, policy-snapshot, defense-probe);
+  // the hub sends only frames for declared capabilities (§5.2 rule 3).
+  repeated string capabilities = 3;
+  // The agent's maximum understood envelope major; the hub sends only ≤
+  // that major (§5.2 rule 2, D-core-04 transcode rule adapted to the
+  // stream).
+  int32 supported_wefteventversion = 4;
+  // The cluster this agent registers as; must match the bootstrap token's
+  // cluster row.
+  string cluster = 5;
+}
+
+// RegisterResponse issues the mTLS credential and the resume watermark.
+message RegisterResponse {
+  // agent/{cluster-id}, 30 d, platform intermediate (§5.2 step 4).
+  string client_cert_pem = 1;
+  // The private key for client_cert_pem — the hub generates the agent
+  // keypair at issuance (the §5.2 sketch returns the cert only; without
+  // the key the agent cannot prove the identity).
+  string client_key_pem = 6;
+  string ca_bundle = 2;
+  // Hub connection config for the agent (endpoints, cadences). Shape is
+  // hub-owned configuration data, not contract-critical.
+  google.protobuf.Struct hub_config = 3;
+  // The cluster's highest revision in events.agent_desired_state; the
+  // agent acks it if it matches local state, else the hub replays
+  // (§5.2 rule 4).
+  uint64 revision_watermark = 4;
+  // The request nonce, reflected (S2.8).
+  string nonce = 5;
+}
+
+// DesiredState is one per-cluster revision of rendered desired state
+// (§5.5). The payload is immutable once appended; corrections ship as new
+// revisions. manifest_set is the per-cluster CR set exactly as Fleet
+// rendered it; the agent validates it against the published CRD schemas
+// before SSA-apply (S1.3) and confirms the applied set matches
+// digest_set (S2.2).
+message DesiredState {
+  // Monotonic per cluster (§5.5).
+  uint64 revision = 1;
+  // Must equal the authenticated identity's cluster (S1.3).
+  string cluster = 2;
+  // Canonical digest-set (§5.5): SHA-256 over the canonical serialization
+  // of each CR in the set, sorted by GVK+name, joined. Signed (§7.5).
+  string digest_set = 3;
+  // Cosign signature locator (§7.5).
+  string signature_ref = 4;
+  // chunk_index/total when the CR set exceeds 1 MiB; apply only on the
+  // complete set (§5.6 rule 1).
+  repeated Chunk chunks = 5;
+  // Rendered CR set (canonical YAML stream, gzip).
+  bytes manifest_set = 6;
+}
+
+// Chunk is one slice of a chunked desired-state delivery (§5.6 rule 1,
+// AMEND-fleet-7): chunk frames are DesiredState{revision, chunks} with an
+// empty manifest_set, one chunk's bytes per frame; the agent assembles by
+// index order and applies only the complete set (incomplete ⇒
+// rejected:chunk_incomplete). A chunked revision holds one delivery-window
+// slot until complete, and the accumulated bytes count against the 1 MiB
+// per-message quota.
+message Chunk {
+  uint32 chunk_index = 1;
+  uint32 chunk_total = 2;
+  bytes data = 3;
+}
+
+// Ack is the agent's per-revision outcome. The outcome taxonomy is the
+// contract Core's fan-in and Fleet's wave gate consume: only "applied"
+// advances last_acked_revision (§5.5).
+message Ack {
+  uint64 revision = 1;
+  // "applied" | "rejected:stale_revision" | "rejected:signature" |
+  // "rejected:schema" | "rejected:target_cluster" | "rejected:chunk_incomplete"
+  string outcome = 2;
+}
+
+// ConditionSnapshot is one per-CR condition from the workload cluster
+// (§5.3 StatusReport). Field shape drafted: the doc names the type and
+// role but not its fields.
+message ConditionSnapshot {
+  string kind = 1;
+  string namespace = 2;
+  string name = 3;
+  string type = 4;
+  string status = 5;
+  string reason = 6;
+  string message = 7;
+  google.protobuf.Timestamp last_transition_time = 8;
+}
+
+// StatusReport is the agent → hub condition fan-in (§5.3); Core writes CR
+// .status as sole writer via the stream (design-core.md §6.6 step 6).
+message StatusReport {
+  // As observed on the applied CR (mirrors the workload Operator).
+  uint64 applied_fleet_revision = 1;
+  // Per-CR conditions from the workload cluster.
+  repeated ConditionSnapshot conditions = 2;
+  string agent_version = 3;
+  // Declared capabilities reporting healthy (§5.2 rule 3).
+  repeated string capabilities_healthy = 4;
+}
+
+// LogRequest is the ring owner's post-RBAC log proxy request (§5.7);
+// sent only to the cluster the release resolves to (S3.15).
+message LogRequest {
+  string namespace = 1;
+  string pod = 2;
+  string since = 3;
+  int64 tail_lines = 4;
+}
+
+// LogChunk is an offset-stamped log chunk for Last-Event-ID replay
+// against Core's 256 KiB resume buffer (design-core.md §5.7).
+message LogChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+  bool more = 3;
+}
+
+// Heartbeat is the 15 s cadence frame; the hub marks a cluster
+// unreachable after 3 missed (45 s) (§5.4, §5.6 rule 1).
+message Heartbeat {
+  string state = 1;
+  int64 cert_expires_in = 2;
+}
+
+// CertRenewal delivers the renewed client cert over the established mTLS
+// stream — never over a fresh bootstrap-token connection (§5.10). The
+// key rides with it for the same reason as the register handshake.
+message CertRenewal {
+  string client_cert_pem = 1;
+  string client_key_pem = 3;
+  string ca_bundle_pem = 2;
+}
+
+// Goaway cuts the stream: "rebalance" | "drain" | "revoked" |
+// "upgrade-required" | "cert-expired" (§5.3, §5.10).
+message Goaway {
+  string reason = 1;
+}
+
+// PolicySnapshot carries the signed Gate policy bundle for the optional
+// per-cluster Gate (§5.4; distribution profile is OQ-gate-03). The bundle
+// is opaque to the hub — Gate owns its format; bundle_hash pins it for the
+// agent's verify-before-install.
+message PolicySnapshot {
+  string bundle_hash = 1;
+  bytes bundle = 2;
+}
+
+// AuditForward relays per-cluster Gate decision frames to the management
+// chain (§5.8). The append format is OQ-gate-01: the frame is opaque
+// bytes; bundle_hash is the policy snapshot the decision ran under.
+message AuditForward {
+  bytes decision_frame = 1;
+  string bundle_hash = 2;
+}

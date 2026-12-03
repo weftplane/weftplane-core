@@ -1,0 +1,2867 @@
+openapi: 3.1.0
+info:
+  title: Weftplane Core API (C1)
+  version: 0.3.0-a2
+  description: |
+    Weftplane Core REST surface (C1) — per design-core.md §5.
+    Conventions (§5.1): errors are RFC 9457 `application/problem+json` with
+    `type` URIs under `https://weftplane.io/problems/{slug}` and extension
+    members `requestId`, `ruleIds` (policy denials), `details`; lists are
+    cursor-paginated (`?cursor=&limit=`, default 50, max 500) returning
+    `{items, nextCursor, totalEstimate}` — except the artifact surface,
+    which relays the Registry C2's own response shapes verbatim (§5.2
+    proxy); unsafe methods honor
+    `Idempotency-Key` (24 h replay); every response carries `X-Request-Id`.
+    Auth: `Authorization: Bearer` with a Core access JWT (15 min,
+    `aud=weftplane-core`) or a `wfp_` api token. Deny-by-default RBAC (§6.2):
+    any action without an explicit allow binding is 403.
+
+    Problem slugs used by this API: `unauthenticated` (401),
+    `forbidden` (403, deny-by-default RBAC), `quota-exceeded` (403),
+    `invalid-input` (400),
+    `not-found` (404), `conflict` (409), `policy-denied` (422, with
+    `ruleIds`), `policy-pending` (422), `unpinned` (422, artifact reference
+    unresolvable to a digest), `unsigned` (422), `sandbox-invalid` (422,
+    SandboxRun allowlist/validation refusal, OQ-studio-03),
+    `policy-precheck-unavailable`
+    (503, retryable), `policy-enforcement-absent` (503).
+servers:
+  - url: http://localhost:8080
+    description: Public REST surface (8080). Ops surface (8081) serves /healthz, /readyz, /metrics.
+tags:
+  - name: auth
+  - name: iam
+  - name: artifacts
+  - name: releases
+  - name: definitions
+  - name: audit
+  - name: sandboxes
+  - name: fleet
+  - name: meta
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      tags: [meta]
+      summary: Liveness probe
+      operationId: getHealthz
+      security: []
+      responses:
+        "200":
+          description: Service is alive.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+  /readyz:
+    get:
+      tags: [meta]
+      summary: Readiness probe (DB + informer sync)
+      operationId: getReadyz
+      security: []
+      responses:
+        "200":
+          description: Ready.
+          content:
+            text/plain:
+              schema: { type: string, const: ok }
+        "503":
+          $ref: "#/components/responses/Problem"
+  /.well-known/jwks.json:
+    get:
+      tags: [meta]
+      summary: Core token-signing keys (ES256, dual-key overlap)
+      operationId: getJwks
+      security: []
+      responses:
+        "200":
+          description: JWKS document.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Jwks" }
+  /v1/auth/sessions:
+    post:
+      tags: [auth]
+      summary: Exchange an OIDC ID token for a Core session
+      description: |
+        Public (+ID token). Verifies the ID token (issuer, aud, signature via
+        cached IdP JWKS), JIT-provisions the user (issuer+sub) and syncs the
+        `groups` claim, then mints a 30-day session with a 15-minute access
+        JWT and a rotating refresh token. Group-derived access is evaluated at
+        session creation only (§6.1).
+      operationId: createSession
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SessionCreateRequest" }
+      responses:
+        "201":
+          description: Session created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionCreated" }
+        default:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags: [auth]
+      summary: List the calling principal's sessions
+      operationId: listSessions
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Sessions (own only).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/auth/sessions/refresh:
+    post:
+      tags: [auth]
+      summary: Rotate the refresh token
+      description: |
+        Rotating refresh (§7.1): presenting an already-used refresh token —
+        outside the ≤30 s per-family reuse-grace window — revokes the entire
+        token family (theft signal).
+      operationId: refreshSession
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: Refreshed; new token pair returned.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionCreated" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/auth/sessions/{sessionId}:
+    delete:
+      tags: [auth]
+      summary: Revoke a session (own)
+      operationId: revokeSession
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Revoked.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/auth/bootstrap/session:
+    post:
+      tags: [auth]
+      summary: First-run bootstrap session
+      description: |
+        Single-use, 24 h bootstrap token → platform-admin session. The token
+        burns on first session creation; the session holds no other powers
+        until it creates the first workspace and a human admin binding.
+      operationId: createBootstrapSession
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BootstrapSessionRequest" }
+      responses:
+        "201":
+          description: Bootstrap session created; token burned.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionCreated" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/whoami:
+    get:
+      tags: [auth]
+      summary: Principal, bindings, quotas, feature flags
+      operationId: whoami
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: Caller identity and effective access.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Whoami" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces:
+    get:
+      tags: [iam]
+      summary: List workspaces visible to the caller
+      operationId: listWorkspaces
+      x-required-role: any
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Workspaces.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkspaceList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a workspace (platform admin only)
+      operationId: createWorkspace
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkspaceCreate" }
+      responses:
+        "201":
+          description: Workspace created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        "403":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [iam]
+      summary: Get a workspace
+      operationId: getWorkspace
+      x-required-role: V
+      responses:
+        "200":
+          description: Workspace.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [iam]
+      summary: Update a workspace (displayName, quota, settings)
+      operationId: patchWorkspace
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WorkspacePatch" }
+      responses:
+        "200":
+          description: Updated workspace.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Workspace" }
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [iam]
+      summary: Soft-delete a workspace (7-day grace)
+      operationId: deleteWorkspace
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted (soft).
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/projects:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [iam]
+      summary: List projects in a workspace
+      operationId: listProjects
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Projects.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProjectList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a project (namespace auto-assigned)
+      operationId: createProject
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProjectCreate" }
+      responses:
+        "201":
+          description: Project created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+        "403":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/projects/{project}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Project"
+    get:
+      tags: [iam]
+      summary: Get a project
+      operationId: getProject
+      x-required-role: V
+      responses:
+        "200":
+          description: Project.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [iam]
+      summary: Update a project (status)
+      operationId: patchProject
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [active, suspended]
+                  description: Zero-migration status patch (projects.status is free text); displayName is spec-deferred.
+      responses:
+        "200":
+          description: Updated project.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Project" }
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [iam]
+      summary: Delete a project
+      operationId: deleteProject
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/role_bindings:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [iam]
+      summary: List role bindings in a workspace
+      operationId: listWorkspaceRoleBindings
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Role bindings.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBindingList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a role binding (workspace/project/resource scope)
+      operationId: createWorkspaceRoleBinding
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoleBindingCreate" }
+      responses:
+        "201":
+          description: Binding created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBinding" }
+        "403":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/role_bindings/{bindingId}:
+    delete:
+      tags: [iam]
+      summary: Delete a workspace-scoped role binding
+      operationId: deleteWorkspaceRoleBinding
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Workspace"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: bindingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Deleted.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/projects/{project}/role_bindings:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Project"
+    get:
+      tags: [iam]
+      summary: List project-scoped role bindings
+      operationId: listProjectRoleBindings
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Role bindings.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBindingList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a project-scoped role binding
+      operationId: createProjectRoleBinding
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoleBindingCreate" }
+      responses:
+        "201":
+          description: Binding created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBinding" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/projects/{project}/role_bindings/{bindingId}:
+    delete:
+      tags: [iam]
+      summary: Delete a project-scoped role binding
+      operationId: deleteProjectRoleBinding
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Workspace"
+        - $ref: "#/components/parameters/Project"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: bindingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Deleted.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/platform/role_bindings:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      tags: [iam]
+      summary: List platform-scope role bindings
+      operationId: listPlatformRoleBindings
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Bindings.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBindingList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a platform-scope role binding
+      operationId: createPlatformRoleBinding
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RoleBindingCreate" }
+      responses:
+        "201":
+          description: Binding created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RoleBinding" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/platform/role_bindings/{bindingId}:
+    delete:
+      tags: [iam]
+      summary: Delete a platform-scope role binding
+      operationId: deletePlatformRoleBinding
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: bindingId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Deleted.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/roles:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [iam]
+      summary: List custom roles (allow/deny rule sets)
+      operationId: listCustomRoles
+      x-required-role: V
+      responses:
+        "200":
+          description: Custom roles.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomRoleList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a custom role
+      operationId: createCustomRole
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CustomRoleCreate" }
+      responses:
+        "201":
+          description: Custom role created (version 1).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomRole" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/roles/{roleId}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - name: roleId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [iam]
+      summary: Get a custom role
+      operationId: getCustomRole
+      x-required-role: V
+      responses:
+        "200":
+          description: Custom role.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomRole" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [iam]
+      summary: Edit a custom role (bumps version; bindings pin their version)
+      operationId: patchCustomRole
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CustomRoleCreate" }
+      responses:
+        "200":
+          description: Updated custom role.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomRole" }
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [iam]
+      summary: Delete a custom role (fail if bindings reference it)
+      operationId: deleteCustomRole
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted.
+        "409":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/users:
+    get:
+      tags: [iam]
+      summary: List users (JIT-provisioned on first OIDC login)
+      operationId: listUsers
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Users.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/users/{userId}:
+    patch:
+      tags: [iam]
+      summary: Disable/enable a user
+      operationId: patchUser
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, disabled] }
+      responses:
+        "200":
+          description: Updated user.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/User" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/groups:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      tags: [iam]
+      summary: List groups (local + OIDC claim-synced)
+      operationId: listGroups
+      x-required-role: PA
+      responses:
+        "200":
+          description: Groups.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GroupList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a local group
+      operationId: createGroup
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/GroupCreate" }
+      responses:
+        "201":
+          description: Group created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Group" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/groups/{groupId}/members:
+    post:
+      tags: [iam]
+      summary: Add a member to a group
+      operationId: addGroupMember
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: groupId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [userId]
+              properties:
+                userId: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Member added.
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [iam]
+      summary: Remove a member from a group
+      operationId: removeGroupMember
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
+        - name: groupId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: userId
+          in: query
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Member removed.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/service_accounts:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [iam]
+      summary: List service accounts
+      operationId: listServiceAccounts
+      x-required-role: V
+      responses:
+        "200":
+          description: Service accounts.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceAccountList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [iam]
+      summary: Create a service account (no default bindings — least privilege)
+      operationId: createServiceAccount
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ServiceAccountCreate" }
+      responses:
+        "201":
+          description: Service account created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceAccount" }
+        "403":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/service_accounts/{serviceAccountId}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - name: serviceAccountId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [iam]
+      summary: Get a service account
+      operationId: getServiceAccount
+      x-required-role: V
+      responses:
+        "200":
+          description: Service account.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceAccount" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [iam]
+      summary: Update description/status
+      operationId: patchServiceAccount
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ServiceAccountPatch" }
+      responses:
+        "200":
+          description: Updated service account.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ServiceAccount" }
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [iam]
+      summary: Delete a service account (revokes its tokens)
+      operationId: deleteServiceAccount
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/service_accounts/{serviceAccountId}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - name: serviceAccountId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [iam]
+      summary: Mint an api token (secret returned once; SHA-256 at rest)
+      operationId: createApiToken
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ApiTokenCreate" }
+      responses:
+        "201":
+          description: Token created; `token` appears exactly once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiTokenCreated" }
+        default:
+          $ref: "#/components/responses/Problem"
+    get:
+      tags: [iam]
+      summary: List api tokens (metadata only — never the secret)
+      operationId: listApiTokens
+      x-required-role: A
+      responses:
+        "200":
+          description: Tokens.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ApiTokenList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/service_accounts/{serviceAccountId}/tokens/{tokenId}:
+    delete:
+      tags: [iam]
+      summary: Revoke an api token
+      operationId: revokeApiToken
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Workspace"
+        - name: serviceAccountId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: tokenId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "204":
+          description: Revoked.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/artifacts:
+    get:
+      tags: [artifacts]
+      summary: Search artifacts (proxy → Registry C2 /v1/search)
+      operationId: searchArtifacts
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: workspace
+          in: query
+          schema: { type: string }
+          description: Workspace name scoping the forwarded role context; defaults to the principal's single workspace when exactly one exists, else 422 workspace-required.
+        - name: q
+          in: query
+          schema: { type: string, maxLength: 128 }
+        - name: type
+          in: query
+          schema: { type: string, enum: [agent, mcp, skill, prompt] }
+        - name: curation
+          in: query
+          schema: { type: string }
+        - name: label
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Matched artifacts (Registry passthrough + Core request id).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArtifactSearch" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/resolve:
+    get:
+      tags: [artifacts]
+      summary: Resolve an artifact reference (proxy → Registry C2 /v1/resolve)
+      description: |
+        Exactly one of version/digest/channel. Deployers resolve through
+        read-or-deploy visibility; 410 tombstoned carries reason and
+        tombstonedBy. Core uses this for F4 digest resolution and
+        verification metadata (§7.1).
+      operationId: resolveArtifact
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: workspace
+          in: query
+          schema: { type: string }
+          description: Workspace name scoping the forwarded role context.
+        - name: type
+          in: query
+          required: true
+          schema: { type: string, enum: [agent, mcp, skill, prompt] }
+        - name: name
+          in: query
+          required: true
+          schema: { type: string, maxLength: 255 }
+        - name: version
+          in: query
+          schema: { type: string }
+        - name: digest
+          in: query
+          schema: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        - name: channel
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Resolution.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResolveResponse" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/pull-credentials:
+    post:
+      tags: [artifacts]
+      summary: Mint pull credentials (proxy → Registry C2 #12)
+      description: |
+        The selector body forwards to the Registry unmodified (the Registry
+        owns strict-schema validation). The response's repo is host-ful —
+        backend external host + path (S2 H-1) — and passes through exactly
+        as served; consumers hand it to their OCI client. Platform-managed
+        backends mint no secret (the CLI pulls anonymously); adapter
+        backends may add username/secret short-lived tokens.
+      operationId: pullCredentials
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: workspace
+          in: query
+          schema: { type: string }
+          description: Workspace name scoping the forwarded role context; defaults to the principal's single workspace when exactly one exists, else 422 workspace-required.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PullCredentialsRequest" }
+      responses:
+        "201":
+          description: Pull credentials (Registry passthrough).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PullCredentials" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/artifacts/{artifactId}:
+    get:
+      tags: [artifacts]
+      summary: Artifact detail (proxy → Registry C2)
+      operationId: getArtifact
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Artifact detail (Registry passthrough).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArtifactDetail" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/artifacts/{artifactId}/versions:
+    get:
+      tags: [artifacts]
+      summary: List versions of an artifact (proxy → Registry C2)
+      operationId: listArtifactVersions
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Versions (Registry passthrough).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArtifactVersionList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/artifacts/{artifactId}/versions/{version}:
+    get:
+      tags: [artifacts]
+      summary: One version of an artifact (proxy → Registry C2)
+      operationId: getArtifactVersion
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Version (Registry passthrough).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ArtifactVersion" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/artifacts/{artifactId}/versions/{version}/verification:
+    get:
+      tags: [artifacts]
+      summary: Verification record for one version (proxy → Registry C2; JSON null when unrecorded)
+      operationId: getArtifactVerification
+      x-required-role: artifact.read
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: artifactId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Verification record or null.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Verification" }
+                  - { type: "null" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/releases:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [releases]
+      summary: List releases in a workspace
+      operationId: listReleases
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: Releases.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReleaseList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [releases]
+      summary: Deploy or rollback (F4) — resolves the artifact to a digest and writes the AgentRelease CR
+      description: |
+        Deploy orchestration per design-core §6.4: authz → write-ahead
+        audit → Registry resolve (type+name+ref → digest+repository) →
+        Gate deploy-precheck (advisory) → AgentRelease CR write → 201, or
+        → 202 awaiting_approval when the pre-check parks on a
+        require-approval decision (the CR is still written — §6.4).
+        Problem outcomes: `unpinned` (422 — no resolvable artifact reference),
+        `policy-denied` (422 + ruleIds — pre-check deny, no CR write),
+        `policy-pending` (422 — artifact publish decision outstanding),
+        `policy-enforcement-absent` (503 — Gate validating webhook absent),
+        `conflict` (409 — concurrent modification; refetch +
+        retry). Rollback = POST referencing a previous release's digest (new
+        revision, never in-place mutation). Re-deploying an existing release
+        name is a new revision of the same CR (§5.2 rule 4): the superseded
+        pin is retained in the release's `history`, the spec change bumps
+        generation, and the operator carries Status.Revision (§5.6).
+      operationId: createRelease
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeployRequest" }
+      responses:
+        "201":
+          description: |
+            Release created (CR written). For artifact.type=mcp (C-3) the
+            body is the MCP render instead: {id, name, namespace, workspace,
+            project, artifact{type,name,digest,descriptorDigest,
+            descriptorRepository,verification}, mcp, resourceVersion,
+            conditions, createdAt} — artifact.digest is the IMAGE digest for
+            image sources / the descriptor-bundle digest for remote, and the
+            caller-supplied spec rides `mcp`.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Release" }
+        "202":
+          description: |
+            Deploy parked pending approval (§6.4): the CR IS the stored
+            desired state and the write succeeded; a require-approval
+            policy decision is outstanding. Gate's controller writes the
+            ApprovalPending policy condition and resume is the condition
+            flip — core never enforces the resume. Supersede by re-deploy
+            (voids the parked decision per §6.4).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state, decisionId, ruleIds]
+                properties:
+                  state: { type: string, enum: [awaiting_approval] }
+                  decisionId: { type: string, description: The pending Gate decision id (also stamped on the CR). }
+                  ruleIds: { type: array, items: { type: string }, description: The policy rules that required approval. }
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/releases/{namespace}/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [releases]
+      summary: Get a release (informer cache read)
+      operationId: getRelease
+      x-required-role: V
+      responses:
+        "200":
+          description: Release.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Release" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [releases]
+      summary: Patch replicas (scale) — new revision, digest pin immutable
+      operationId: patchRelease
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReleasePatch" }
+      responses:
+        "200":
+          description: Patched release.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Release" }
+        "409":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [releases]
+      summary: Retire a release
+      operationId: deleteRelease
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Retired.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/releases/{namespace}/{name}/describe:
+    get:
+      tags: [releases]
+      summary: CR + conditions + recent events + related AgentDefinition (informer cache)
+      operationId: describeRelease
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Workspace"
+        - $ref: "#/components/parameters/Namespace"
+        - $ref: "#/components/parameters/Name"
+      responses:
+        "200":
+          description: Describe bundle.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReleaseDescribe" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/agent_definitions:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [definitions]
+      summary: List AgentDefinitions (CR proxy, C4)
+      operationId: listAgentDefinitions
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "200":
+          description: AgentDefinitions.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentDefinitionList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [definitions]
+      summary: Create an AgentDefinition (CR write, C4)
+      operationId: createAgentDefinition
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentDefinitionCreate" }
+      responses:
+        "201":
+          description: AgentDefinition created.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentDefinition" }
+        "409":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/agent_definitions/{namespace}/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [definitions]
+      summary: Get an AgentDefinition
+      operationId: getAgentDefinition
+      x-required-role: V
+      responses:
+        "200":
+          description: AgentDefinition.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentDefinition" }
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [definitions]
+      summary: Patch an AgentDefinition (spec overlay)
+      operationId: patchAgentDefinition
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentDefinitionCreate" }
+      responses:
+        "200":
+          description: Patched AgentDefinition.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentDefinition" }
+        "409":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/audit:
+    get:
+      tags: [audit]
+      summary: Query platform audit (hash-chained)
+      operationId: queryAudit
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Audit entries.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/audit:
+    get:
+      tags: [audit]
+      summary: Query workspace audit
+      operationId: queryWorkspaceAudit
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Workspace"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Audit entries (workspace scope).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/audit/verify:
+    get:
+      tags: [audit]
+      summary: Latest chain verification result
+      operationId: verifyAudit
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: Verification result.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditVerify" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/approvals:
+    get:
+      tags: [approvals]
+      summary: Approval inbox (proxy → Gate C6 ApprovalService/ListApprovals, §5.6)
+      operationId: listApprovals
+      x-required-role: approval.decide
+      description: >
+        Core-only tenancy: the forwarded workspace is the resolved
+        ?workspace= (C2-proxy pattern) and the deciding principal is minted
+        server-side at decide time — a client-supplied actor header is
+        structurally unreachable. The response is the protojson wire form of
+        Gate's frozen ListApprovalsResponse (approvals, next_page_token;
+        pagination offset-based, default 50 / max 100).
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: workspace
+          in: query
+          schema: { type: string }
+          description: Workspace name scoping the forwarded role context; defaults to the principal's single workspace when exactly one exists, else 422 workspace-required.
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: subject_kind
+          in: query
+          schema: { type: string }
+        - name: subject_ns
+          in: query
+          schema: { type: string }
+        - name: subject_name
+          in: query
+          schema: { type: string }
+        - name: page_size
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+          description: Server-side clamped to the §5.6 max of 100.
+        - name: page_token
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Approval page (protojson of weftplane.gate.v1.ListApprovalsResponse).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { type: object }
+        "503":
+          description: Gate client unavailable (dev without CORE_GATE_URL).
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/approvals/{approvalId}/decision:
+    post:
+      tags: [approvals]
+      summary: Record one decision (proxy → Gate C6 ApprovalService/DecideApproval, §5.6)
+      operationId: decideApproval
+      x-required-role: approval.decide
+      description: >
+        The caller names only the approval id: core fetches the approval
+        server-side, authorizes approval.decide against its bound workspace
+        (empty workspace = platform bindings only), mints the actor from the
+        authenticated session's iam.k8s_identity_mappings principal
+        (ref-preferred, else sorted-first), and supplies Gate the
+        snapshotted object itself — the change digest is always derived
+        server-side. Gate's §5.6 invariant refusals surface as 409
+        approval-refused with the refusal verbatim.
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: approvalId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, deny]
+                note:
+                  type: string
+                  description: The §5.6 note recorded verbatim.
+      responses:
+        "200":
+          description: The decided Approval (protojson of weftplane.gate.v1.Approval).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { type: object }
+        "403":
+          description: Not an approver of the bound workspace, a service account, or an identity without a k8s mapping (identity-unmapped).
+        "409":
+          description: Invariant refusal (approval-refused) — superseded, expired, or already decided; detail carries the refusal verbatim.
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes:
+    post:
+      tags: [sandboxes]
+      summary: Provision a sandbox test run (OQ-studio-03) — validate, write the lease Secret, write the SandboxRun CR
+      description: |
+        The studio executor's provision path (design-studio §5.2, D-13):
+        studio composes the SandboxRun CR and Core writes it via Core's SA —
+        studio never touches the API server. The body carries the composed CR
+        and the run-scoped gateway lease token; the token is written ONLY
+        into the `weftplane-system` Secret named by
+        `spec.gatewayLease.secretName` (key `token`) and never appears in the
+        CR, logs, or audit. Validation is a strict allowlist: unknown fields
+        are refused; `definition` must be JSON ≤ 256KiB whose sha256 equals
+        `spec.definitionDigest`; `ttl` ≤ 8h; `egressProfile` must be
+        `gateway+lens`; the name must be `sbx-*`; resources must be positive;
+        optional `budget` caps are never negative (zero composes as absent);
+        `spec.gatewayLease.secretName` is pinned to the derived
+        `wp-sbx-<suffix>-lease`.
+        Idempotent per Idempotency-Key; a live duplicate name is `conflict`
+        (409). The `wp-sbx-*` workload namespace is created by the Operator
+        (§5.2 step 4). Problem outcomes: `sandbox-invalid` (422),
+        `conflict` (409), `kube-unavailable` (503).
+      operationId: provisionSandbox
+      x-required-role: sandbox.write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sandbox, leaseToken]
+              properties:
+                sandbox: { $ref: "#/components/schemas/SandboxRunInput" }
+                leaseToken:
+                  type: string
+                  maxLength: 8192
+                  description: The run-scoped gateway lease; stored only in the lease Secret.
+      responses:
+        "201":
+          description: CR written; the Operator reconciles toward Ready.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, namespace]
+                properties:
+                  name: { type: string, pattern: '^sbx-' }
+                  namespace: { type: string, description: The wp-sbx-* namespace the Operator creates. }
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, pattern: '^sbx-' }
+    get:
+      tags: [sandboxes]
+      summary: Sandbox status relayed from CR conditions
+      description: |
+        Reads the SandboxRun CR status (Operator-owned conditions). 404 until
+        the CR exists — the studio executor treats 404 as retryable backoff
+        while provisioning. Requires `sandbox.read` scoped to the CR's
+        workspace.
+      operationId: getSandbox
+      x-required-role: sandbox.read
+      responses:
+        "200":
+          description: The sandbox's provisioning state.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "404":
+          description: No such CR (retryable while provisioning).
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/sandboxes/{name}/teardown:
+    post:
+      tags: [sandboxes]
+      summary: Request teardown (deletes the SandboxRun CR; the Operator's finalizer does the rest)
+      description: |
+        Idempotent: repeat calls (including after the CR is gone) answer 202.
+        Lease revocation, budget close, and namespace deletion are the
+        Operator's finalizer (design-studio §5.6).
+      operationId: teardownSandbox
+      x-required-role: sandbox.write
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "202":
+          description: Teardown requested (or already complete).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name]
+                properties:
+                  name: { type: string }
+        "403":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    post:
+      tags: [fleet]
+      summary: Register a workload cluster (F6)
+      description: |
+        Platform-admin only. Creates the cluster registry row and stages its
+        one-time bootstrap token (≤ 30 d validity, SHA-256 at rest). The
+        token is returned exactly once — stage it in the target namespace
+        as the Agent chart's bootstrap Secret (ADMINISTRATION §6.3).
+      operationId: registerCluster
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ClusterCreate" }
+      responses:
+        "201":
+          description: Cluster registered; the bootstrap token is shown once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Cluster" }
+        default:
+          $ref: "#/components/responses/Problem"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT or wfp_ token
+      description: Core access JWT (aud=weftplane-core) or `wfp_` api token.
+  headers:
+    RequestId:
+      description: Echoed or generated request id.
+      schema: { type: string }
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: Replays the original result for 24 h on retry (scoped to principal, method, path).
+      schema: { type: string, maxLength: 255 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor from a previous page (base64url JSON {"k","i","d"}).
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+    Workspace:
+      name: workspace
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+    Project:
+      name: project
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+    Namespace:
+      name: namespace
+      in: path
+      required: true
+      schema: { type: string, pattern: '^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$' }
+    Name:
+      name: name
+      in: path
+      required: true
+      schema: { type: string, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$' }
+  responses:
+    Problem:
+      description: RFC 9457 problem+json (see info.description for slugs).
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/RequestId" }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/Problem" }
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          description: https://weftplane.io/problems/{slug}
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        requestId: { type: string }
+        ruleIds:
+          type: array
+          items: { type: string }
+          description: Policy rule identifiers on policy-denied / policy-pending problems.
+        details:
+          type: object
+          additionalProperties: true
+    Jwks:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            required: [kty, crv, x, y, kid, use, alg]
+            properties:
+              kty: { type: string, const: EC }
+              crv: { type: string, const: P-256 }
+              x: { type: string }
+              y: { type: string }
+              kid: { type: string }
+              use: { type: string, const: sig }
+              alg: { type: string, const: ES256 }
+    SessionCreateRequest:
+      type: object
+      required: [idToken, client]
+      properties:
+        idToken: { type: string, description: OIDC ID token; accepted only here (§6.1). }
+        client: { type: string, enum: [cli, console] }
+        deviceLabel: { type: string, maxLength: 128, description: OS/hostname snapshot for the session list. }
+    RefreshRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken: { type: string, description: wfp_srt_… rotating refresh token. }
+    BootstrapSessionRequest:
+      type: object
+      required: [token, client]
+      properties:
+        token: { type: string, description: Single-use 24 h bootstrap token. }
+        client: { type: string, enum: [cli, console] }
+    SessionCreated:
+      type: object
+      required: [accessToken, refreshToken, tokenType, expiresAt, principal]
+      properties:
+        accessToken: { type: string, description: Core access JWT; 15 min. }
+        refreshToken: { type: string, description: wfp_srt_… ; rotating. }
+        tokenType: { type: string, const: Bearer }
+        expiresAt: { type: string, format: date-time }
+        principal: { $ref: "#/components/schemas/Principal" }
+    Principal:
+      type: object
+      required: [type, id]
+      properties:
+        type: { type: string, enum: [user, service_account, bootstrap] }
+        id: { type: string, format: uuid }
+        displayName: { type: string }
+        email: { type: string }
+    Session:
+      type: object
+      required: [id, client, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        client: { type: string, enum: [cli, console] }
+        deviceLabel: { type: string }
+        createdAt: { type: string, format: date-time }
+        lastRefreshedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    SessionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Session" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    Whoami:
+      type: object
+      required: [principal, bindings]
+      properties:
+        principal: { $ref: "#/components/schemas/Principal" }
+        bindings:
+          type: array
+          items: { $ref: "#/components/schemas/RoleBinding" }
+        quotas:
+          type: object
+          additionalProperties: { type: integer }
+        featureFlags:
+          type: object
+          additionalProperties: true
+    Workspace:
+      type: object
+      required: [id, name, status, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        displayName: { type: string, maxLength: 128 }
+        status: { type: string, enum: [active, suspended, deleting] }
+        quota:
+          type: object
+          properties:
+            maxProjects: { type: integer, minimum: 1 }
+            maxReleases: { type: integer }
+            maxApiTokens: { type: integer }
+            maxWebhookSubscriptions: { type: integer }
+        settings:
+          type: object
+          additionalProperties: true
+          description: Workspace settings, e.g. publish.fail-closed (§6.3).
+        createdAt: { type: string, format: date-time, readOnly: true }
+        updatedAt: { type: string, format: date-time, readOnly: true }
+    WorkspaceCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        displayName: { type: string, maxLength: 128 }
+        quota:
+          type: object
+          properties:
+            maxProjects: { type: integer, minimum: 1 }
+            maxReleases: { type: integer }
+            maxApiTokens: { type: integer }
+            maxWebhookSubscriptions: { type: integer }
+    WorkspacePatch:
+      type: object
+      properties:
+        displayName: { type: string, maxLength: 128 }
+        status: { type: string, enum: [active, suspended] }
+        quota:
+          type: object
+          additionalProperties: { type: integer }
+        settings:
+          type: object
+          additionalProperties: true
+    WorkspaceList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Workspace" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    Project:
+      type: object
+      required: [id, workspaceId, name, namespace, status, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        workspaceId: { type: string, format: uuid, readOnly: true }
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        namespace:
+          type: string
+          readOnly: true
+          description: wp-{ws}-{proj}-{hash8}.
+        status: { type: string, enum: [active, suspended] }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    ProjectCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+    ProjectList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Project" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    RoleRef:
+      type: object
+      description: Built-in role name or custom role id (binding pins the custom role version).
+      properties:
+        name:
+          type: string
+          enum: [admin, publisher, deployer, approver, viewer, auditor]
+        customRoleId: { type: string, format: uuid }
+    Subject:
+      type: object
+      required: [type, id]
+      properties:
+        type: { type: string, enum: [user, group, service_account] }
+        id: { type: string, format: uuid }
+    RoleBinding:
+      type: object
+      required: [id, scope, role, subject, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        scope: { type: string, enum: [platform, workspace, project, resource] }
+        workspace: { type: string, readOnly: true }
+        project: { type: string, readOnly: true }
+        resource:
+          type: string
+          description: kind/ns/name for resource scope, e.g. release/wp-acme-web/sre-assistant.
+        role: { $ref: "#/components/schemas/RoleRef" }
+        subject: { $ref: "#/components/schemas/Subject" }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    RoleBindingCreate:
+      type: object
+      required: [scope, role, subject]
+      properties:
+        scope: { type: string, enum: [platform, workspace, project, resource] }
+        project: { type: string, description: Required for project/resource scope. }
+        resource: { type: string, description: Required for resource scope; kind/ns/name. }
+        role: { $ref: "#/components/schemas/RoleRef" }
+        subject: { $ref: "#/components/schemas/Subject" }
+    RoleBindingList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RoleBinding" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    CustomRole:
+      type: object
+      required: [id, name, rules, version, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        rules:
+          type: array
+          items:
+            type: object
+            required: [action, effect]
+            properties:
+              action: { type: string, description: e.g. release.write, artifact.read. }
+              effect: { type: string, enum: [allow, deny] }
+        version: { type: integer, readOnly: true }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    CustomRoleCreate:
+      type: object
+      required: [name, rules]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        rules:
+          type: array
+          items:
+            type: object
+            required: [action, effect]
+            properties:
+              action: { type: string }
+              effect: { type: string, enum: [allow, deny] }
+    CustomRoleList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/CustomRole" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    User:
+      type: object
+      required: [id, issuer, subject, status, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        issuer: { type: string, readOnly: true }
+        subject: { type: string, readOnly: true }
+        email: { type: string }
+        displayName: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        lastLoginAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    UserList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/User" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    Group:
+      type: object
+      required: [id, source, name, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        source: { type: string, enum: [oidc, local] }
+        externalId: { type: [string, "null"] }
+        name: { type: string }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    GroupCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+    GroupList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Group" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    ServiceAccount:
+      type: object
+      required: [id, workspaceId, name, status, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        workspaceId: { type: string, format: uuid, readOnly: true }
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        description: { type: string }
+        status: { type: string, enum: [active, disabled] }
+        lastUsedAt: { type: [string, "null"], format: date-time }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    ServiceAccountCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        description: { type: string }
+    ServiceAccountPatch:
+      type: object
+      properties:
+        description: { type: string }
+        status: { type: string, enum: [active, disabled] }
+    ServiceAccountList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ServiceAccount" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    ApiTokenCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string }
+        expiresAt:
+          type: string
+          format: date-time
+          description: Mandatory expiry; default 90 d, max 365 d.
+    ApiTokenCreated:
+      type: object
+      required: [id, name, tokenPrefix, token, expiresAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true }
+        name: { type: string }
+        tokenPrefix: { type: string, readOnly: true, description: First 12 chars; display/audit only. }
+        token: { type: string, description: wfp_… secret; returned exactly once. }
+        expiresAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    ApiTokenList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, name, tokenPrefix, createdAt]
+            properties:
+              id: { type: string, format: uuid }
+              name: { type: string }
+              tokenPrefix: { type: string }
+              expiresAt: { type: string, format: date-time }
+              lastUsedAt: { type: [string, "null"], format: date-time }
+              createdAt: { type: string, format: date-time }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    K8sCondition:
+      type: object
+      required: [type, status, lastTransitionTime, reason, message]
+      properties:
+        type: { type: string }
+        status: { type: string, enum: ["True", "False", Unknown] }
+        observedGeneration: { type: integer }
+        lastTransitionTime: { type: string, format: date-time }
+        reason: { type: string }
+        message: { type: string }
+    Verification:
+      type: object
+      description: Registry verification record (C2 passthrough shape).
+      required: [cosign, verifiedAt]
+      properties:
+        cosign:
+          type: object
+          required: [status]
+          properties:
+            status: { type: string, enum: [verified, unsigned, untrusted, error] }
+            details: {}
+        sbom:
+          type: object
+          properties:
+            digest: { type: string }
+            mediaType: { type: string }
+        provenance: { type: object }
+        verifiedAt: { type: string, format: date-time }
+    ResolveResponse:
+      type: object
+      description: Registry resolution (C2 passthrough shape).
+      required: [artifactId, versionId, version, digest, repo, manifestMediaType, policyState]
+      properties:
+        artifactId: { type: string, format: uuid }
+        versionId: { type: string, format: uuid }
+        version: { type: string }
+        digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        repo: { type: string }
+        manifestMediaType: { type: string }
+        policyState: { type: string, enum: [clear, pending] }
+        resolvedTag: { type: string }
+    PullCredentialsRequest:
+      type: object
+      description: C2 #12 selector — exactly one of version/digest/channel (the Registry validates and resolves).
+      required: [type, name]
+      properties:
+        type: { type: string, enum: [agent, mcp, skill, prompt] }
+        name: { type: string, maxLength: 255 }
+        version: { type: string }
+        digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        channel: { type: string }
+    PullCredentials:
+      type: object
+      description: Registry passthrough shape — repo is host-ful (S2 H-1).
+      required: [repo]
+      properties:
+        repo: { type: string }
+        digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        mode: { type: string }
+        username: { type: string }
+        secret: { type: string }
+        expiresAt: { type: string, format: date-time }
+    ArtifactVersion:
+      type: object
+      description: Registry version DTO (C2 passthrough shape).
+      required: [id, version, digest, manifestMediaType, configDigest, sizeBytes, layerCount, publishedBy, publishedAt, policyState]
+      properties:
+        id: { type: string, format: uuid }
+        artifactId: { type: string, format: uuid }
+        version: { type: string }
+        digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        manifestMediaType: { type: string }
+        configDigest: { type: string }
+        sizeBytes: { type: integer, format: int64 }
+        layerCount: { type: integer }
+        publishedBy: { type: string }
+        publishedAt: { type: string, format: date-time }
+        policyState: { type: string, enum: [clear, pending] }
+        channels:
+          type: array
+          items: { type: string }
+    ArtifactVersionList:
+      type: object
+      description: Registry versions response (C2 passthrough shape).
+      required: [versions]
+      properties:
+        versions:
+          type: array
+          items: { $ref: "#/components/schemas/ArtifactVersion" }
+        nextCursor: { type: [string, "null"] }
+    ArtifactDetail:
+      type: object
+      required: [id, type, name, workspaceId]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [agent, mcp, skill, prompt] }
+        name: { type: string, maxLength: 255 }
+        workspaceId: { type: string, format: uuid }
+        description: { type: string }
+        deprecated: { type: boolean }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        latestVersion: { $ref: "#/components/schemas/ArtifactVersion" }
+        versions:
+          type: array
+          items: { $ref: "#/components/schemas/ArtifactVersion" }
+        verification: { $ref: "#/components/schemas/Verification" }
+        referrals:
+          type: array
+          items:
+            type: object
+            required: [kind, name]
+            properties:
+              kind: { type: string }
+              name: { type: string }
+              version: { type: string }
+              digest: { type: string }
+              resolvedDigest: { type: string }
+    ArtifactSearch:
+      type: object
+      description: Registry search response (C2 passthrough shape) — NOT the §5.1 list convention.
+      required: [results, facets]
+      properties:
+        results:
+          type: array
+          items: { $ref: "#/components/schemas/ArtifactSearchItem" }
+        facets: { $ref: "#/components/schemas/ArtifactFacets" }
+        nextCursor: { type: [string, "null"] }
+    ArtifactSearchItem:
+      type: object
+      description: One Registry search row (C2 passthrough shape).
+      required: [id, type, name, workspaceId, latest, curation, cosignStatus, score]
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [agent, mcp, skill, prompt] }
+        name: { type: string, maxLength: 255 }
+        workspaceId: { type: string, format: uuid }
+        description: { type: string }
+        deprecated: { type: boolean }
+        latest: { $ref: "#/components/schemas/ArtifactVersion" }
+        curation: { type: string }
+        cosignStatus: { type: string }
+        score: { type: number }
+    ArtifactFacets:
+      type: object
+      description: Facet counts consistent with the scoping predicate.
+      required: [types, curations, labels, sigVerified]
+      properties:
+        types:
+          type: object
+          additionalProperties: { type: integer }
+        curations:
+          type: object
+          additionalProperties: { type: integer }
+        labels:
+          type: object
+          additionalProperties: { type: integer }
+        sigVerified: { type: integer }
+    ValueSource:
+      type: object
+      description: Exactly one of value | secretKeyRef; enforced server-side.
+      properties:
+        value: { type: string, maxLength: 4096 }
+        secretKeyRef:
+          type: object
+          required: [name, key]
+          properties:
+            name: { type: string, maxLength: 253 }
+            key: { type: string, maxLength: 253, pattern: '^[-._a-zA-Z0-9]+$' }
+    SandboxRunInput:
+      type: object
+      description: |
+        The studio-composed SandboxRun CR (agents.weftplane.io/v1alpha1,
+        design-studio §5.1). Strict allowlist: unknown fields are refused
+        (422 sandbox-invalid), including metadata.namespace/labels and any
+        status block — those are Core/Operator-owned.
+      required: [apiVersion, kind, metadata, spec]
+      properties:
+        apiVersion: { type: string, enum: [agents.weftplane.io/v1alpha1] }
+        kind: { type: string, enum: [SandboxRun] }
+        metadata:
+          type: object
+          required: [name, annotations]
+          properties:
+            name:
+              type: string
+              pattern: '^sbx-[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$'
+              description: sbx-<suffix>; the suffix names the wp-sbx-* namespace.
+            annotations:
+              type: object
+              description: 'Exactly {"weftplane.io/sandbox": "true"}.'
+              required: ["weftplane.io/sandbox"]
+              properties:
+                "weftplane.io/sandbox": { type: string, enum: ["true"] }
+        spec:
+          type: object
+          required: [workspace, project, definitionDigest, definition, ttl, resources, gatewayLease, egressProfile]
+          properties:
+            workspace: { type: string, description: Workspace name; must resolve (404 otherwise) and scopes the RBAC target. }
+            project: { type: string }
+            definitionDigest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+            definition:
+              type: string
+              description: The AgentDefinition JSON, ≤ 256KiB compacted, hashing (sha256) to definitionDigest.
+            ttl: { type: string, description: Hard deadline; > 0 and ≤ 8h. }
+            resources:
+              type: object
+              required: [cpu, memory, pods]
+              description: Per-namespace ResourceQuota inputs; all positive.
+              properties:
+                cpu: { type: string }
+                memory: { type: string }
+                pods: { type: integer, minimum: 1 }
+            budget:
+              type: object
+              required: [tokenCap, costCapMicros]
+              description: Applied per-run spend ceilings (§5.5); neither cap negative, a zero-value budget is stored as absent.
+              properties:
+                tokenCap: { type: integer, minimum: 0 }
+                costCapMicros: { type: integer, minimum: 0 }
+            gatewayLease:
+              type: object
+              required: [secretName]
+              properties:
+                secretName: { type: string, maxLength: 253, description: Pinned to the composer's derivation wp-sbx-<suffix>-lease; any other value is refused 422. Key "token" Secret written by Core's SA; the lease token never enters the CR. }
+            egressProfile: { type: string, enum: [gateway+lens] }
+            redaction:
+              type: object
+              properties:
+                ruleset: { type: integer, description: Lens ruleset applied to run data. }
+            telemetry:
+              type: object
+              properties:
+                ingest: { type: boolean, description: Toggles the lens-ingest egress allowlist entry. }
+    Sandbox:
+      type: object
+      required: [name, namespace]
+      properties:
+        name: { type: string, pattern: '^sbx-' }
+        namespace: { type: string, description: The wp-sbx-* workload namespace (status-stamped once the Operator reconciles, derived from the name before that). }
+        conditions:
+          type: array
+          description: Operator-owned conditions (Provisioned, Ready, TeardownComplete).
+          items: { type: object }
+        provisionedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    DeployRequest:
+      type: object
+      required: [project, name, artifact]
+      properties:
+        project: { type: string, description: Project name; Core maps to the project namespace. }
+        name:
+          type: string
+          maxLength: 253
+          description: Release name (AgentRelease metadata.name); §5.3 omits it.
+        artifact:
+          type: object
+          required: [type, name]
+          description: Exactly one of digest | version | channel — Core resolves any channel to a digest at write time via Registry /v1/resolve; unresolvable → 422 unpinned. A client-supplied digest is still resolved through Registry (repository + verification metadata) and validated. For type=mcp this rule does not apply — the `mcp` source block is the pin (required for type=mcp, C-3).
+          properties:
+            type: { type: string, enum: [agent, mcp, skill, prompt] }
+            name: { type: string, maxLength: 255 }
+            digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+            version: { type: string, maxLength: 1024, description: Bounded so one history entry can never exceed the 256KiB artifact-history annotation cap (the trim must never drop the just-appended superseded pin). }
+            channel: { type: string }
+            repository:
+              type: string
+              maxLength: 255
+              description: Optional pre-resolved registry repository (CRD spec.artifact.repository). Core resolves it via Registry §7.1 when absent (F4); callers may supply it in environments without Registry.
+        target:
+          type: object
+          properties:
+            cluster: { type: string, description: T2 routes to Fleet placement; T1 absent-or-management-cluster else 422. }
+            replicas: { type: integer, minimum: 0, maximum: 99 }
+        runtime:
+          type: object
+          description: Optional; Core defaults adapter=kagent, serviceAccountName=default. §5.3 lacks it; the frozen CR requires these at write.
+          properties:
+            adapter: { type: string, enum: [kagent, custom-agent] }
+            serviceAccountName: { type: string, maxLength: 253 }
+            resources: { type: object }
+            imagePullSecrets:
+              type: array
+              items:
+                type: object
+                required: [name]
+                properties:
+                  name: { type: string }
+        values:
+          type: object
+          additionalProperties: { $ref: "#/components/schemas/ValueSource" }
+          maxProperties: 128
+        mcp:
+          $ref: "#/components/schemas/MCPArtifactSpec"
+    MCPArtifactSpec:
+      type: object
+      required: [source, transport]
+      description: |
+        Caller-supplied MCPArtifact spec (C-3, ratified): required iff
+        artifact.type=mcp, written as the MCPArtifact CR verbatim. The
+        source block IS the pin — image.digest is the caller-resolved IMAGE
+        digest (the webhook-checked digest annotation equals it); Registry
+        /v1/resolve pins the descriptor-bundle digest+repository
+        server-side as provenance annotations. Validation mirrors the CRD
+        CEL/structural contract exactly (the operator webhook enforces
+        again at admission). A remote source requires a Registry-resolved
+        descriptor digest (no honest annotation without it — 422 unpinned).
+      properties:
+        source:
+          type: object
+          description: Exactly one of image | remote | stdio (CRD CEL).
+          properties:
+            image:
+              type: object
+              required: [repository, digest]
+              properties:
+                repository: { type: string, maxLength: 255, pattern: '^[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*$' }
+                digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$', description: The IMAGE digest, caller-resolved. }
+                command: { type: array, items: { type: string } }
+                args: { type: array, items: { type: string } }
+                port: { type: integer, minimum: 1, maximum: 65535, default: 8080 }
+                args_from: { type: object, description: ConfigMapKeyRef — plain-data args only. }
+            remote:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, maxLength: 2048, pattern: '^https://' }
+            stdio:
+              type: object
+              properties:
+                command: { type: array, items: { type: string } }
+                args: { type: array, items: { type: string } }
+        transport: { type: string, enum: [stdio, sse, streamable-http] }
+        description: { type: string }
+        capabilities: { type: array, items: { type: string, enum: [tools, resources, prompts, sampling, roots] } }
+        tools:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [name]
+            properties:
+              name: { type: string, minLength: 1, maxLength: 255 }
+              description: { type: string, maxLength: 1024 }
+        headersFrom:
+          type: array
+          description: Auth headers; secrets ONLY via secretKeyRef.
+          items:
+            type: object
+            required: [name, secretKeyRef]
+            properties:
+              name: { type: string, minLength: 1, maxLength: 128, pattern: '^[a-zA-Z0-9-]+$' }
+              secretKeyRef:
+                type: object
+                required: [name, key]
+                properties:
+                  name: { type: string }
+                  key: { type: string }
+        resources: { type: object }
+        expose:
+          type: object
+          properties:
+            service: { type: boolean, default: true }
+    Release:
+      type: object
+      required: [id, name, namespace, workspace, project, artifact, runtime, revision, createdAt]
+      properties:
+        id: { type: string, format: uuid, readOnly: true, description: Decision/audit linkage; Core-generated. }
+        name: { type: string, readOnly: true }
+        namespace: { type: string, readOnly: true }
+        workspace: { type: string, readOnly: true }
+        project: { type: string, readOnly: true }
+        artifact:
+          type: object
+          required: [type, name, digest, repository]
+          properties:
+            type: { type: string, enum: [agent, mcp, skill, prompt] }
+            name: { type: string }
+            digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+            repository: { type: string }
+            version: { type: string }
+            verification:
+              type: object
+              description: §7.1 verification metadata captured at write time (from Registry C2).
+              properties:
+                cosignStatus: { type: string, enum: [verified, unsigned, untrusted, error] }
+                policyState: { type: string, enum: [clear, pending] }
+                decisionId:
+                  type: string
+                  format: uuid
+                  description: Advisory deploy-precheck decision (§6.4); also on the CR as annotations.weftplane.io/decision-id and in the audit outcome_detail. Absent when the pre-check was unavailable.
+        runtime:
+          type: object
+          properties:
+            adapter: { type: string, enum: [kagent, custom-agent] }
+            replicas: { type: integer, minimum: 0, maximum: 99 }
+            serviceAccountName: { type: string }
+        revision: { type: integer, readOnly: true, description: Monotonic (CR status.revision, §5.6). }
+        resourceVersion: { type: string, readOnly: true }
+        history:
+          type: array
+          readOnly: true
+          description: §5.2 rule 4 — superseded artifact pins, oldest first (Core-owned CR annotation; the D-cli-09 rollback timeline source). Absent on a release never re-deployed.
+          items:
+            type: object
+            required: [digest, revision, recordedAt]
+            properties:
+              digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+              repository: { type: string }
+              version: { type: string }
+              type: { type: string, enum: [agent, mcp, skill, prompt] }
+              name: { type: string }
+              revision: { type: integer, description: The Status.Revision the pin was current at (operator §5.6; 0 before its first reconcile). }
+              recordedAt: { type: string, format: date-time }
+        conditions:
+          type: array
+          items: { $ref: "#/components/schemas/K8sCondition" }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    ReleaseList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Release" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    ReleasePatch:
+      type: object
+      properties:
+        replicas: { type: integer, minimum: 0, maximum: 99 }
+        labels: { type: object, additionalProperties: { type: string } }
+    ReleaseDescribe:
+      type: object
+      required: [release]
+      properties:
+        release: { $ref: "#/components/schemas/Release" }
+        definition:
+          allOf:
+            - $ref: "#/components/schemas/AgentDefinition"
+          description: The related AgentDefinition, when definitionRef is set.
+        events:
+          type: array
+          description: Recent events for the release (informer-cache backed).
+          items: { type: object, additionalProperties: true }
+    AgentDefinitionCreate:
+      type: object
+      required: [name, spec]
+      properties:
+        name: { type: string, maxLength: 253, pattern: '^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$' }
+        project:
+          type: string
+          description: Project the definition's CR namespace comes from (§5.2 has workspace-level definition endpoints but the frozen CRDs are project-namespaced). Optional when the workspace has exactly one project; 422 project-required when ambiguous.
+        spec: { $ref: "#/components/schemas/AgentDefinitionSpec" }
+    AgentDefinitionSpec:
+      type: object
+      required: [instructions, modelProfile]
+      properties:
+        instructions:
+          type: object
+          description: Exactly one of inline | configMapRef | artifactRef (frozen CRD CEL).
+          properties:
+            inline: { type: string }
+            configMapRef:
+              type: object
+              required: [name, key]
+              properties:
+                name: { type: string, maxLength: 253 }
+                key: { type: string, maxLength: 253, pattern: '^[-._a-zA-Z0-9]+$' }
+            artifactRef:
+              type: object
+              required: [digest, repository]
+              properties:
+                digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+                repository: { type: string, maxLength: 255 }
+                path: { type: string, maxLength: 512 }
+                version: { type: string, maxLength: 128 }
+        modelProfile:
+          type: object
+          required: [provider, model]
+          properties:
+            provider: { type: string, maxLength: 64, description: Open string. }
+            model: { type: string, maxLength: 255 }
+            apiKeySecretRef:
+              type: object
+              required: [name, key]
+              properties:
+                name: { type: string, maxLength: 253 }
+                key: { type: string, maxLength: 253 }
+            baseUrl: { type: string, maxLength: 2048 }
+            parameters:
+              type: object
+              additionalProperties: { type: string }
+              maxProperties: 64
+        runtime:
+          type: object
+          properties:
+            adapter: { type: string, enum: [kagent, custom-agent] }
+        skills:
+          type: array
+          maxItems: 50
+          items: { $ref: "#/components/schemas/PinnedRef" }
+        prompts:
+          type: array
+          maxItems: 20
+          items: { $ref: "#/components/schemas/PinnedRef" }
+        tools:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required: [mcpRef]
+            properties:
+              mcpRef:
+                type: object
+                required: [name]
+                properties:
+                  name: { type: string, maxLength: 253 }
+              tools:
+                type: array
+                items: { type: string }
+        subAgents:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [name]
+            properties:
+              name: { type: string, maxLength: 253 }
+        inputSchema: { type: object }
+        outputSchema: { type: object }
+    PinnedRef:
+      type: object
+      required: [ref]
+      properties:
+        ref:
+          type: object
+          required: [name, digest]
+          properties:
+            name: { type: string, maxLength: 253 }
+            digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+    AgentDefinition:
+      type: object
+      required: [name, namespace, spec]
+      properties:
+        name: { type: string, readOnly: true }
+        namespace: { type: string, readOnly: true }
+        workspace: { type: string, readOnly: true }
+        spec: { $ref: "#/components/schemas/AgentDefinitionSpec" }
+        resourceVersion: { type: string, readOnly: true }
+        createdAt: { type: string, format: date-time, readOnly: true }
+    AgentDefinitionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AgentDefinition" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    AuditEntry:
+      type: object
+      required: [id, time, actorType, action, requestId]
+      properties:
+        id: { type: string, format: uuid }
+        time: { type: string, format: date-time }
+        actorType: { type: string, enum: [user, service_account, system, agent] }
+        actorDisplay: { type: string }
+        workspace: { type: string }
+        action: { type: string, description: e.g. release.create, iam.role_binding.delete. }
+        resourceType: { type: string }
+        resourceId: { type: string }
+        requestId: { type: string }
+        decisionId: { type: [string, "null"], format: uuid, description: Gate decision (pre-check or webhook), if any. }
+        outcome: { type: string, enum: [pending, success, failure] }
+    AuditList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/AuditEntry" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    AuditVerify:
+      type: object
+      required: [valid, verifiedRows]
+      properties:
+        valid: { type: boolean }
+        headId: { type: [string, "null"], format: uuid }
+        headHash: { type: [string, "null"], description: Hex-encoded chain head. }
+        verifiedRows: { type: integer }
+        lastAnchoredAt: { type: [string, "null"], format: date-time }
+    ClusterCreate:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 255, description: Cluster name (citext-unique); the Agent's cluster.name default. }
+        labels:
+          type: object
+          additionalProperties: true
+          description: Free-form labels stored with the registry row.
+    Cluster:
+      type: object
+      required: [id, name, status, labels, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string, enum: [registered, connected, unreachable, retired] }
+        labels: { type: object, additionalProperties: true }
+        bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only on registration. }
+        createdAt: { type: string, format: date-time }
