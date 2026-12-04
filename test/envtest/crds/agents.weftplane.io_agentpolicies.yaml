@@ -20,7 +20,7 @@ spec:
         description: |-
           AgentPolicy is schema only: the Operator defines the storage shape; Gate (C5)
           owns semantics, evaluation, and the policy webhook. Status is written by Gate,
-          not the Operator (§4.6, D6 split).
+          not the Operator (§4.6).
         properties:
           apiVersion:
             description: |-
@@ -85,7 +85,7 @@ spec:
                     rego:
                       description: |-
                         RegoPolicy is a Rego bundle reference; bundles are pinned by digest and
-                        cosign-verified by Gate (S3.9).
+                        cosign-verified by Gate.
                       properties:
                         bundleRef:
                           description: |-

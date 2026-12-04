@@ -22,7 +22,7 @@ spec:
           accepted and inert — no controller reconciles them, and absence of status means
           "not implemented". A future controller must not auto-execute pre-existing CRs:
           execution requires an explicit agents.weftplane.io/workflow-ack: "true"
-          annotation set post-upgrade by a human (S-op-3.6).
+          annotation set post-upgrade by a human.
         properties:
           apiVersion:
             description: |-

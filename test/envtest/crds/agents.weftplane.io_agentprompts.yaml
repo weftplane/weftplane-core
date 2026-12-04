@@ -32,7 +32,7 @@ spec:
       openAPIV3Schema:
         description: |-
           AgentPrompt is a version-controlled prompt template (§4.5); rendered into agent
-          configuration — never into ConfigMaps containing secret material (D10).
+          configuration — never into ConfigMaps containing secret material.
         properties:
           apiVersion:
             description: |-

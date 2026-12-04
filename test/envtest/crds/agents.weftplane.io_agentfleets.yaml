@@ -105,7 +105,7 @@ spec:
                         values:
                           additionalProperties:
                             description: |-
-                              ValueSource is plain data or a secret reference — never a literal secret (D10).
+                              ValueSource is plain data or a secret reference — never a literal secret.
                               Exactly one of the two sources must be set; secret-shaped keys may not carry a
                               literal value (enforced on the maps holding ValueSource entries).
                             properties:

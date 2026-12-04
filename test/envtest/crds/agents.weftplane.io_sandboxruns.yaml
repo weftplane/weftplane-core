@@ -1,0 +1,294 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: sandboxruns.agents.weftplane.io
+spec:
+  group: agents.weftplane.io
+  names:
+    kind: SandboxRun
+    listKind: SandboxRunList
+    plural: sandboxruns
+    singular: sandboxrun
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.expiresAt
+      name: Expires
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SandboxRun is an ephemeral single-run sandbox (§5.1): studio composes it,
+          Core's service account writes it, and the Operator owns reconciliation and
+          the entire status. The sandbox namespace wp-sbx-<runId> is created by the
+          controller and reaped at the hard deadline.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              SandboxRunSpec is the studio-authored half of the CR (§5.1); field names
+              mirror the studio composer (internal/sandbox/compose.go) exactly. The
+              embedded definition is self-contained: materialization never depends on
+              studio being reachable.
+            properties:
+              budget:
+                description: |-
+                  Budget carries the studio-computed clamped caps (RATIFIED addition,
+                  §5.5); stamped into status.appliedBudget at Provisioned. Optional —
+                  the studio composer rider adds it in a follow-up.
+                properties:
+                  costCapMicros:
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  tokenCap:
+                    format: int64
+                    minimum: 0
+                    type: integer
+                required:
+                - costCapMicros
+                - tokenCap
+                type: object
+              definition:
+                description: |-
+                  Definition is the AgentDefinition JSON (v1alpha1 spec shape), ≤ 256 KiB,
+                  verified against definitionDigest (§5.1). RawExtension preserves it
+                  byte-exact for the hash check; required by the schema, and its
+                  non-emptiness/well-formedness is a controller backstop (a CEL rule
+                  cannot see inside a preserved-unknown object).
+                type: object
+                x-kubernetes-preserve-unknown-fields: true
+              definitionDigest:
+                description: |-
+                  DefinitionDigest pins the embedded definition: "sha256:<64 hex>",
+                  verified by the controller before any child is created.
+                pattern: ^sha256:[a-f0-9]{64}$
+                type: string
+              egressProfile:
+                description: |-
+                  EgressProfile is the only allowed profile set (§5.3): "gateway"
+                  always, "gateway+lens" exactly when telemetry.ingest (CEL-enforced).
+                enum:
+                - gateway
+                - gateway+lens
+                type: string
+              gatewayLease:
+                description: GatewayLease names the lease Secret in the CR's namespace
+                  (§5.3).
+                properties:
+                  secretName:
+                    maxLength: 253
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                required:
+                - secretName
+                type: object
+              project:
+                description: Project is informational (§5.1).
+                maxLength: 253
+                type: string
+              redaction:
+                description: Redaction is the Lens ruleset stamp (§4.7).
+                properties:
+                  ruleset:
+                    type: integer
+                required:
+                - ruleset
+                type: object
+              resources:
+                description: Resources feeds the per-namespace ResourceQuota + LimitRange
+                  (§5.7).
+                properties:
+                  cpu:
+                    maxLength: 64
+                    type: string
+                  memory:
+                    maxLength: 64
+                    type: string
+                  pods:
+                    minimum: 1
+                    type: integer
+                required:
+                - cpu
+                - memory
+                - pods
+                type: object
+              telemetry:
+                description: Telemetry controls the lens-ingest egress allowance (§5.3).
+                properties:
+                  ingest:
+                    type: boolean
+                required:
+                - ingest
+                type: object
+              ttl:
+                description: |-
+                  TTL is the hard teardown deadline (§5.6): parsed as a Go duration,
+                  bounded (0, 8h] by the controller backstop; expiresAt is derived once
+                  at provision and never extended.
+                maxLength: 32
+                minLength: 1
+                type: string
+              workspace:
+                description: |-
+                  Workspace owns the run; rides the namespace label for Lens queries and
+                  cost attribution (§5.7).
+                maxLength: 63
+                type: string
+            required:
+            - definition
+            - definitionDigest
+            - egressProfile
+            - gatewayLease
+            - redaction
+            - resources
+            - telemetry
+            - ttl
+            - workspace
+            type: object
+          status:
+            description: |-
+              SandboxRunStatus is operator-owned only (§5.1): studio/Core never write it.
+              expiresAt is set once at provision and never extended (§5.6).
+            properties:
+              appliedBudget:
+                description: |-
+                  AppliedBudget records the caps actually enforced (§5.5). Absent when
+                  the CR carried no spec.budget.
+                properties:
+                  costCapMicros:
+                    format: int64
+                    type: integer
+                  tokenCap:
+                    format: int64
+                    type: integer
+                required:
+                - costCapMicros
+                - tokenCap
+                type: object
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              decisionId:
+                description: |-
+                  DecisionID mirrors the agents.weftplane.io/decision-id annotation that
+                  Gate's controller writes post-admission (§4.0). The Operator copies it
+                  into status and never sets the annotation itself; absent annotation
+                  means no gate decision is recorded.
+                maxLength: 255
+                type: string
+              expiresAt:
+                description: |-
+                  ExpiresAt is provisionedAt + ttl, stamped once and never extended
+                  (§5.6: wall-clock enforcement).
+                format: date-time
+                type: string
+              namespace:
+                description: Namespace is the ephemeral sandbox namespace (wp-sbx-<runId>).
+                maxLength: 253
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is set on every status write (§4.0).
+                format: int64
+                type: integer
+              provisionedAt:
+                description: |-
+                  ProvisionedAt is stamped once at provision; the TTL deadline is derived
+                  from it on every controller restart (deterministic, no external state).
+                format: date-time
+                type: string
+            required:
+            - observedGeneration
+            type: object
+        required:
+        - spec
+        type: object
+        x-kubernetes-validations:
+        - message: SandboxRun names are sbx-<runId> (§5.1)
+          rule: self.metadata.name.startsWith('sbx-')
+        - message: egressProfile gateway+lens is allowed exactly when telemetry.ingest
+            is set (§5.3)
+          rule: (self.spec.egressProfile == 'gateway+lens') == self.spec.telemetry.ingest
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -138,7 +138,7 @@ spec:
                 properties:
                   apiKeySecretRef:
                     description: APIKeySecretRef is required unless Provider is "Gateway"
-                      (key held by the Gateway, D10).
+                      (key held by the Gateway).
                     properties:
                       key:
                         description: Key is a Secret key (k8s key charset).
@@ -166,7 +166,7 @@ spec:
                     additionalProperties:
                       type: string
                     description: |-
-                      Parameters are plain data only (D10); self is the map, macros iterate its keys.
+                      Parameters are plain data only; self is the map, macros iterate its keys.
                       MaxProperties bounds the CEL cost of the key predicate (apiserver budget).
                     maxProperties: 64
                     type: object
@@ -174,7 +174,7 @@ spec:
                     - message: parameters must not contain secret-shaped keys (D10)
                       rule: self.all(k, !k.lowerAscii().matches('(^|[_-])(password|passwd|secret|token|api[_-]?key|private[_-]?key|credential|access[_-]?key)([_-]|$)'))
                   provider:
-                    description: 'Provider is an open string (D-op-05): OpenAI|Anthropic|AzureOpenAI|Gemini|Bedrock|Ollama|Gateway
+                    description: 'Provider is an open string: OpenAI|Anthropic|AzureOpenAI|Gemini|Bedrock|Ollama|Gateway
                       and future ones; adapters fail closed on unmapped values.'
                     maxLength: 64
                     type: string

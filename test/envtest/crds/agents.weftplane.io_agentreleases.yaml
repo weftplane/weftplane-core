@@ -37,7 +37,7 @@ spec:
           AgentRelease binds an immutable artifact (by digest) to a target environment;
           it is the CR that drives all reconciliation and carries deployment status (§4.2).
           Rollback creates a NEW release (§6.3); the writer resolves any channel to a
-          digest at write time (D-op-01).
+          digest at write time.
         properties:
           apiVersion:
             description: |-
@@ -123,8 +123,8 @@ spec:
                     - custom-agent
                     type: string
                   imagePullSecrets:
-                    description: ImagePullSecrets are secret *references* only (D10);
-                      kubelet resolves them.
+                    description: ImagePullSecrets are secret *references* only; kubelet
+                      resolves them.
                     items:
                       description: |-
                         LocalObjectReference contains enough information to let you locate the
@@ -218,7 +218,7 @@ spec:
               values:
                 additionalProperties:
                   description: |-
-                    ValueSource is plain data or a secret reference — never a literal secret (D10).
+                    ValueSource is plain data or a secret reference — never a literal secret.
                     Exactly one of the two sources must be set; secret-shaped keys may not carry a
                     literal value (enforced on the maps holding ValueSource entries).
                   properties:
@@ -250,7 +250,7 @@ spec:
                     rule: has(self.value) != has(self.secretKeyRef)
                 description: |-
                   Values are per-release config; exactly one of value | secretKeyRef per entry
-                  (D10, on ValueSource), and secret-shaped keys may not carry a literal value.
+                  (on ValueSource), and secret-shaped keys may not carry a literal value.
                   MaxProperties bounds the CEL cost of the key predicate (apiserver budget).
                 maxProperties: 128
                 type: object
@@ -270,7 +270,7 @@ spec:
           status:
             description: |-
               AgentReleaseStatus is the observed state of a release (§4.2/§4.9). Revision and
-              AppliedFleetRevision are monotonic at the schema level (§5.6, S1.3) — even a
+              AppliedFleetRevision are monotonic at the schema level (§5.6) — even a
               privileged writer cannot regress them.
             properties:
               adapter:
@@ -278,7 +278,7 @@ spec:
                 type: string
               appliedFleetRevision:
                 description: AppliedFleetRevision mirrors agents.weftplane.io/fleet-revision
-                  (0 = none); regressions are denied (S1.3).
+                  (0 = none); regressions are denied.
                 format: int64
                 type: integer
               children:

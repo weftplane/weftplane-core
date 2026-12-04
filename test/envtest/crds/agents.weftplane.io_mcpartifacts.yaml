@@ -36,7 +36,7 @@ spec:
         description: |-
           MCPArtifact registers an MCP server (§4.3). The mcpartifact-controller renders
           Deployment+Service for source.image only; remote and stdio are referenced, not
-          deployed — egress enforcement lives with the Gateway (S2.3), not here.
+          deployed — egress enforcement lives with the Gateway, not here.
         properties:
           apiVersion:
             description: |-
@@ -82,17 +82,15 @@ spec:
                 properties:
                   service:
                     default: true
-                    description: Service defaults to true (structural default, D-op-02).
+                    description: Service defaults to true (structural default).
                     type: boolean
                 required:
                 - service
                 type: object
               headersFrom:
-                description: HeadersFrom carries auth headers; secrets only via secretKeyRef
-                  (D10).
+                description: HeadersFrom carries auth headers; secrets only via secretKeyRef.
                 items:
-                  description: HeaderSource is one auth header; secrets ONLY via secretKeyRef
-                    (D10).
+                  description: HeaderSource is one auth header; secrets ONLY via secretKeyRef.
                   properties:
                     name:
                       description: Name is an HTTP header token.
