@@ -4,7 +4,7 @@ package core
 
 // Real-apiserver drill (the accepted deferral): the F4 CreateRelease
 // paths and gateway CRUD against a real kube-apiserver via envtest, with
-// the full 8-kind CRD set installed. Spokes remain httptest fakes; the
+// the full 9-kind CRD set installed. Spokes remain httptest fakes; the
 // store is the f4Store testcontainer PG. Skipped when KUBEBUILDER_ASSETS
 // is unset (run `make test-envtest`).
 
@@ -106,8 +106,8 @@ func bootEnvtest() error {
 	if err := cl.List(ctx, crds); err != nil {
 		return fmt.Errorf("list CRDs: %w", err)
 	}
-	if len(crds.Items) != 8 {
-		return fmt.Errorf("CRD count = %d, want the 8-kind set", len(crds.Items))
+	if len(crds.Items) != 9 {
+		return fmt.Errorf("CRD count = %d, want the 9-kind set", len(crds.Items))
 	}
 	return nil
 }
