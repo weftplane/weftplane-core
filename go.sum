@@ -205,6 +205,8 @@ github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqo
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
 github.com/weftplane/weftplane-operator v0.0.2-0.20261121170618-e1ee00e03bb3 h1:A7d6wa41KhKj0JQMV7/u3EStTqFZtstA4eiCVu29IHE=
 github.com/weftplane/weftplane-operator v0.0.2-0.20261121170618-e1ee00e03bb3/go.mod h1:43oUdeAtK35SgEi5j+Xf7Ld/7+b+MCBQT2yY1Bg6EPc=
+github.com/weftplane/weftplane-operator v1.0.0 h1:fqyvqrNeFICRNYBUQHFaWe34q4DxtyolLUdYNQSWkrQ=
+github.com/weftplane/weftplane-operator v1.0.0/go.mod h1:43oUdeAtK35SgEi5j+Xf7Ld/7+b+MCBQT2yY1Bg6EPc=
 github.com/x448/float16 v0.8.4 h1:qLwI1I70+NjRFUR3zs1JPUCgaCXSh3SW62uAKT1mSBM=
 github.com/x448/float16 v0.8.4/go.mod h1:14CWIYCyZA/cWjXOioeEpHeN/83MdbZDRQHoFcYsOfg=
 github.com/yusufpapurcu/wmi v1.2.4 h1:zFUKzehAFReQwLys1b/iSMl+JQGSCSjtVqQn9bBrPo0=
