@@ -1,7 +1,25 @@
-# weftplane-core — v1.0.0
+# weftplane-core — Changelog
 
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
+
+## v1.0.1 (2026-12-05)
+
+Re-cut from the consolidated post-GA main; republishes the component's
+image and chart from current source.
+
+- Cluster registration: `POST /v1/clusters` creates the cluster row and
+  issues its one-time bootstrap token in a single transaction.
+- Internal-listener TLS is file-path driven via env (`CORE_TLS_CERT`,
+  `CORE_TLS_KEY`, `CORE_CLIENT_CA`), with paired-set validation and
+  refusals to serve plaintext when an identity is required.
+- Dependencies: requires `weftplane-operator v1.0.0` (the re-cut tag,
+  which supersedes the pre-squash pseudo-version pin).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.1`
+(image tag `v1.0.1`).
+
+## v1.0.0
 
 ## Added
 

@@ -1,24 +1,17 @@
 # Weftplane Core — Design
 
-| Field | Value |
-|---|---|
-| Document | `design-core.md` |
-| Status | Current — v1.0.0 |
-| Scope | Central API server: the platform REST surface, workspace/IAM, orchestration hub, control-stream host, event/webhook hub, sole Kubernetes touchpoint |
-| Parent | `design-platform.md` |
-| Siblings | `design-registry.md`, `design-operator.md`, `design-gate.md`, `design-fleet.md`, `design-gateway.md`, `design-lens.md`, `design-console.md`, `design-cli.md` |
-| Decision record | §12 |
+> Design record for weftplane-core. Platform-wide context: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md). Sibling records: [design-registry.md](https://github.com/weftplane/weftplane-registry/blob/main/docs/design-registry.md), [design-operator.md](https://github.com/weftplane/weftplane-operator/blob/main/docs/design-operator.md), [design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md), [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md), [design-gateway.md](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md), [design-lens.md](https://github.com/weftplane/weftplane-lens/blob/main/docs/design.md), [design-cli.md](https://github.com/weftplane/weftplane-cli/blob/main/docs/design-cli.md).
 
 ---
 
 ## 1. Purpose
 
-Weftplane Core is the platform's central API server and the entry point for every human and machine client (Console, `wftctl`, CI systems, Studio). Per `design-platform.md` §6, it owns:
+Weftplane Core is the platform's central API server and the entry point for every human and machine client (Console, `wftctl`, CI systems, Studio). Per [design-platform.md §6](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md), it owns:
 
 1. **The platform REST API**: workspaces, projects, IAM, role bindings, service accounts, orchestration verbs, and proxy endpoints to Registry/Gate/Lens.
 2. **Workspace/IAM**: tenants (workspace → project), principals, roles, RoleBindings, deny-by-default authorization.
 3. **Orchestration hub**: hub-and-spoke sequencing of Registry and Gate calls for publish and deploy; spokes never call each other or Core.
-4. **Control-stream hub host**: the endpoint Weft Agents dial (protocol owned by `design-fleet.md` — referenced, not redefined). Core duties: agent authentication (bootstrap token → cert), connection registry, desired-state dispatch, status fan-in.
+4. **Control-stream hub host**: the endpoint Weft Agents dial (protocol owned by [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md) — referenced, not redefined). Core duties: agent authentication (bootstrap token → cert), connection registry, desired-state dispatch, status fan-in.
 5. **Event + webhook hub**: canonical CloudEvents, webhook subscriptions, HMAC-signed at-least-once delivery.
 6. **Sole Kubernetes touchpoint**: only Core touches the management cluster (`agents.weftplane.io` CRDs, pod logs). Console/CLI never receive kubeconfigs.
 
@@ -44,7 +37,7 @@ Non-goals: Core does not store artifacts (Registry), evaluate policy (Gate), pla
 2. Artifact storage, search index internals, referral validation (Registry). Core proxies.
 3. Placement computation and rollout strategy (Fleet, a later phase). Core dispatches what CRs/Fleet produce.
 4. Token-cost analytics and trace storage (Lens). Proxied reads deferred (§11).
-5. Serving Console/CLI UI assets or CLI contract (`design-cli.md`).
+5. Serving Console/CLI UI assets or CLI contract ([design-cli.md](https://github.com/weftplane/weftplane-cli/blob/main/docs/design-cli.md)).
 
 ## 3. Architecture
 
@@ -88,7 +81,7 @@ Module responsibilities:
 | IAM svc | workspaces, projects, users, groups, service accounts, api tokens, role bindings, custom roles, sessions | sqlc + pgx, `iam` schema |
 | Orchestration svc | publish sequencer, deploy sequencer, approvals proxy | Registry/Gate clients over ConnectRPC 9443 mTLS |
 | CR gateway | Read/write `agents.weftplane.io` CRs via controller-runtime typed client; shared informer caches for reads | Sole K8s access; least-privilege ServiceAccount |
-| Hub | 9443 listener for Weft Agents: auth (bootstrap token → cert), per-connection registry, consistent-hash shard ring, desired-state dispatch, status fan-in | Wire protocol defined by `design-fleet.md` |
+| Hub | 9443 listener for Weft Agents: auth (bootstrap token → cert), per-connection registry, consistent-hash shard ring, desired-state dispatch, status fan-in | Wire protocol defined by [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md) |
 | Eventing | Transactional outbox into `events`; LISTEN/NOTIFY wake; webhook delivery worker pool; subscription CRUD | `events` schema |
 | Audit | Write-ahead decision recorder, hash chain, anchors, verifier job | `events.audit_log` (§4.2) |
 | Streaming | Logs SSE (CLI) / WebSocket (Console) broker over pluggable LogSource | §5.7, §6.5 |
@@ -119,7 +112,7 @@ The requirement: any Core replica may serve REST, but desired-state push to a co
 
 Alternatives rejected: Redis pub/sub (extra infra); single hub leader via lease (availability bottleneck, defeats multi-replica SLO); LB sticky sessions only (invisible to app, breaks on rollout).
 
-### 3.4 Request paths (mapping to `design-platform.md` §6.2)
+### 3.4 Request paths (mapping to [design-platform.md §6.2](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md))
 
 - **Control path (§6.2.1):** Console/CLI → Core REST → Core dispatches to Registry/Gate (ConnectRPC). Console never reaches Postgres, CRDs, or spokes directly.
 - **Reconcile path (§6.2.2):** Core writes `AgentRelease`/`AgentDefinition` CRs; Gate's validating webhook enforces at write time — the authoritative enforcement even for GitOps writers. Core additionally performs a **Gate pre-check** *before* writing (fast feedback) — two Gate roles, kept distinct (§6.4).
@@ -760,7 +753,7 @@ Platform eng.        Core                     Weft Agent (workload cluster)
   │                    │ 6 fan-in: Core writes CR .status (sole writer via stream); events emitted
 ```
 
-Protocol message schemas, cert details, and ack semantics are `design-fleet.md`'s; Core defines the endpoint, credential store, ring, and fan-in behavior. Reconnect/replay semantics per §3.3.
+Protocol message schemas, cert details, and ack semantics are [design-fleet.md](https://github.com/weftplane/weftplane-fleet/blob/main/docs/design-fleet.md)'s; Core defines the endpoint, credential store, ring, and fan-in behavior. Reconnect/replay semantics per §3.3.
 
 **Per-cluster authorization:** an agent authenticated as cluster X may receive desired state addressed only to X and publish status only for X; any other request is denied and audited (enforced at the hub regardless of what the protocol tolerates). Desired-state messages carry the monotonically increasing per-cluster revision from §3.3; the agent rejects revisions ≤ last applied.
 
@@ -818,7 +811,7 @@ Concurrent refreshes on one family must not present as theft: a **one-time reuse
 ### 7.3 Transport and headers
 
 - Public REST: TLS terminated at ingress; HSTS set there; Core adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Content-Security-Policy: default-src 'none'`, `Cache-Control: no-store` on `/v1/auth/*`, `/v1/audit*`, `/v1/whoami`.
-- Internal transport: all internal calls (Core↔Registry/Gate/Lens ConnectRPC, Core hub) use **mutual TLS with per-component SPIFFE-style identities** (e.g., `spiffe://weftplane/ns/weftplane/sa/core`) issued by the platform CA — cert-manager is the issuance mechanism; no service mesh required in v0.x. Identity classes: `sa/core`, `sa/registry`, `sa/gate`, `sa/fleet`, `sa/gateway`, `sa/lens` (full internal API), `sa/operator` *(operator → Gateway lease refresh; allowlisted by `design-gateway.md` §5.8 lease.v1)*, `sa/studio` *(studio spoke → Core C1 REST for sandbox provisioning per D-13 — an `iam.service_accounts` principal with a `wfp_` API token, bound `author`; allowlisted by `design-studio.md` §2.3)*, and `agent/{cluster-id}` (hub methods only). **NetworkPolicy in `weftplane-system` is default-deny** with explicit per-service allowlists (Core may egress to Registry/Gate/Lens on 9443; nothing may dial Core's 9443 except in-namespace services and agent ingress). Database layer: each component uses a distinct least-privilege DB role; **Core's role writes only the `iam` and `events` schemas** and no other component's credentials can write them (§3.2). **Resolved principal context forwarding:** end-user authorization is resolved by Core server-side — on every internal call to a spoke (Registry/Gate/Fleet/Lens), Core forwards the resolved context (`actor_type`, `actor_id`, `workspace_id`, the caller's resolved role for the target scope, `request_id`) as explicit request metadata (wire format: HTTP headers `X-Weftplane-Actor-Type`, `X-Weftplane-Actor-Id`, `X-Weftplane-Workspace-Id`, `X-Weftplane-Role`, plus `X-Request-Id`; ConnectRPC metadata maps 1:1 to HTTP headers). Spokes deny any request lacking this context and never decode end-user access tokens.
+- Internal transport: all internal calls (Core↔Registry/Gate/Lens ConnectRPC, Core hub) use **mutual TLS with per-component SPIFFE-style identities** (e.g., `spiffe://weftplane/ns/weftplane/sa/core`) issued by the platform CA — cert-manager is the issuance mechanism; no service mesh required in v0.x. Identity classes: `sa/core`, `sa/registry`, `sa/gate`, `sa/fleet`, `sa/gateway`, `sa/lens` (full internal API), `sa/operator` *(operator → Gateway lease refresh; allowlisted by [design-gateway.md §5.8](https://github.com/weftplane/weftplane-gateway/blob/main/docs/design-gateway.md) lease.v1)*, `sa/studio` *(studio spoke → Core C1 REST for sandbox provisioning per D-13 — an `iam.service_accounts` principal with a `wfp_` API token, bound `author`; allowlisted by the Studio design record, §2.3)*, and `agent/{cluster-id}` (hub methods only). **NetworkPolicy in `weftplane-system` is default-deny** with explicit per-service allowlists (Core may egress to Registry/Gate/Lens on 9443; nothing may dial Core's 9443 except in-namespace services and agent ingress). Database layer: each component uses a distinct least-privilege DB role; **Core's role writes only the `iam` and `events` schemas** and no other component's credentials can write them (§3.2). **Resolved principal context forwarding:** end-user authorization is resolved by Core server-side — on every internal call to a spoke (Registry/Gate/Fleet/Lens), Core forwards the resolved context (`actor_type`, `actor_id`, `workspace_id`, the caller's resolved role for the target scope, `request_id`) as explicit request metadata (wire format: HTTP headers `X-Weftplane-Actor-Type`, `X-Weftplane-Actor-Id`, `X-Weftplane-Workspace-Id`, `X-Weftplane-Role`, plus `X-Request-Id`; ConnectRPC metadata maps 1:1 to HTTP headers). Spokes deny any request lacking this context and never decode end-user access tokens.
 - CORS: explicit allow-list (Console origin); no credentials mode (Bearer header auth).
 - CA hierarchy: the platform **root is offline** (kept out of the cluster); cert-manager issues all identities from a **platform intermediate**; agent client certs (`agent/{cluster-id}`) are signed by the platform intermediate. Root/intermediate rotation cadence and expiry policy are an open item (§11).
 
@@ -871,7 +864,7 @@ Durable enforcement (beyond per-pod counters) is quota- and revocation-based (§
 | Elevation | SA escalates via IAM API | SAs excluded from group-subject matching (§6.2); IAM management requires explicit `admin` binding; bootstrap token burns on use |
 | Elevation | Console/CLI with kubeconfig | Prohibited: kubeconfigs never leave the operator's control; Core's SA is the only workload identity touching K8s |
 
-Policy-specific threats (rule bypass, CEL injection) are Gate's threat model (`design-gate.md`); supply-chain is Registry's and Gate's.
+Policy-specific threats (rule bypass, CEL injection) are Gate's threat model ([design-gate.md](https://github.com/weftplane/weftplane-gate/blob/main/docs/design-gate.md)); supply-chain is Registry's and Gate's.
 
 ### 7.8 Deny-by-default trust model
 
