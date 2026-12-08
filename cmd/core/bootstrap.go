@@ -53,7 +53,10 @@ const (
 // auto-mint is a no-op: there is no namespace to write a Secret into, and
 // minting would strand the token with no reader.
 func stageBootstrap(ctx context.Context, st *store.Store, cl client.Client, inCluster bool, log *slog.Logger) error {
-	if raw := os.Getenv(envBootstrapToken); raw != "" {
+	// TrimSpace mirrors the CLI's input trim: a staged Secret value
+	// routinely carries a trailing newline (echo), and hashing the raw
+	// value would silently mismatch every trimmed submission.
+	if raw := strings.TrimSpace(os.Getenv(envBootstrapToken)); raw != "" {
 		hash := auth.TokenHash(raw)
 		state, err := st.BootstrapTokenStaged(ctx, hash)
 		if err != nil {

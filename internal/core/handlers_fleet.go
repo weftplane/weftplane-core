@@ -18,8 +18,11 @@ import (
 )
 
 // fleetRoutes registers the §6.6 cluster surface: registry mutation is a
-// platform act, so writes gate at platform-scope iam.write.
+// platform act, so writes gate at platform-scope iam.write. The list reads
+// the same family — clusters are platform-level targets (§6.2 step 2) and
+// iam has no read action, so visibility is a platform-admin act too.
 func (s *Server) fleetRoutes(mux routeRegistrar) {
+	mux.HandleFunc("GET /v1/clusters", s.require(rbac.ActionIAMWrite, platformTarget, s.handleClusterList))
 	mux.HandleFunc("POST /v1/clusters", s.require(rbac.ActionIAMWrite, platformTarget, s.idempotent(s.handleClusterCreate)))
 }
 
@@ -38,6 +41,35 @@ type clusterRegistered struct {
 	Labels         json.RawMessage `json:"labels"`
 	BootstrapToken string          `json:"bootstrapToken"`
 	CreatedAt      string          `json:"createdAt"`
+}
+
+// clusterSummary is one GET /v1/clusters item: the agent-connectivity
+// view (§6.6 verification) — no labels, certs, or registry internals.
+type clusterSummary struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Status   string  `json:"status"`
+	LastSeen *string `json:"lastSeen"`
+}
+
+// handleClusterList is GET /v1/clusters: every non-revoked cluster with
+// its registry status and last agent sighting (nil until first contact).
+func (s *Server) handleClusterList(w http.ResponseWriter, r *http.Request) {
+	clusters, err := s.st.ListClusters(r.Context())
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	items := make([]clusterSummary, 0, len(clusters))
+	for _, c := range clusters {
+		var lastSeen *string
+		if c.LastSeenAt != nil {
+			t := c.LastSeenAt.UTC().Format(timeRFC3339)
+			lastSeen = &t
+		}
+		items = append(items, clusterSummary{ID: c.ID, Name: c.Name, Status: c.Status, LastSeen: lastSeen})
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {

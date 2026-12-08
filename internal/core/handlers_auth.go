@@ -300,8 +300,22 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	// TrimSpace mirrors the CLI's input trim (a pasted token may carry
+	// stray whitespace) — the hash below must be of the same value the
+	// staging side trimmed to.
+	req.Token = strings.TrimSpace(req.Token)
 	if !strings.HasPrefix(req.Token, BootstrapPrefix) {
-		s.unauthenticated(w, r)
+		// Descriptive on purpose: a prefix-less submission (a bare hex
+		// token, a truncated copy) is a staging mistake, not a secret to
+		// guard — the shape itself names the fix. Still 401, and the
+		// pre-authn layer has already billed the auth class (§7.4).
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type:   "invalid-bootstrap-token",
+			Title:  "Invalid bootstrap token",
+			Status: http.StatusUnauthorized,
+			Detail: "The bootstrap token must start with " + BootstrapPrefix +
+				" — stage the full prefixed token (a bare hex value or a truncated copy will not authenticate).",
+		})
 		return
 	}
 	refresh, refreshHash, err := auth.NewPrefixedToken(RefreshPrefix)

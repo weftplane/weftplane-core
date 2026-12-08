@@ -3,6 +3,23 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.3 (2026-12-09)
+
+Install hardening: zero-manual-workaround third-party installs.
+
+- Bootstrap tokens are trimmed on both sides — the staged
+  `WEFT_BOOTSTRAP_TOKEN` value at startup and submitted tokens at pickup —
+  so a trailing newline in the staged Secret no longer silently mismatches
+  the CLI's trimmed input.
+- A prefix-less bootstrap submission now returns a descriptive 401 naming
+  the required `wfp_boot_` prefix (previously an unexplained rejection).
+- New `GET /v1/clusters` (platform-scope `iam.write`, the same guard family
+  as cluster registration) returns `[{id, name, status, lastSeen}]` — agent
+  connectivity is verifiable without psql into the datastore.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.3`
+(image tag `v1.0.3`).
+
 ## v1.0.1 (2026-12-05)
 
 Re-cut from the consolidated post-GA main; republishes the component's

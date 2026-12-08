@@ -276,6 +276,37 @@ func TestBootstrapEnvToken(t *testing.T) {
 	}
 }
 
+// A staged secret routinely carries a trailing newline (echo adds one):
+// the staged hash must be of the TRIMMED value, so the CLI's trimmed
+// submission matches — hashing the raw value strands the admin
+// unauthenticated with a silent mismatch (§7.5 hardening).
+func TestBootstrapEnvTokenTrimsWhitespace(t *testing.T) {
+	st := bootStore(t)
+	cl := fakeCluster()
+	log, _ := bootLog()
+	ctx := context.Background()
+	envToken := core.BootstrapPrefix + strings.Repeat("e", 43)
+	t.Setenv(envBootstrapToken, envToken+"\n")
+
+	if err := stageBootstrap(ctx, st, cl, true, log); err != nil {
+		t.Fatalf("env stage: %v", err)
+	}
+	var hash []byte
+	if err := st.Pool.QueryRow(ctx, `select token_hash from iam.bootstrap_tokens`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(auth.TokenHash(envToken), hash) {
+		t.Error("staged hash is not the trimmed token's")
+	}
+	if bytes.Equal(auth.TokenHash(envToken+"\n"), hash) {
+		t.Error("staged hash is of the raw newline-carrying value")
+	}
+	// The trimmed submission (what the CLI sends) burns the row.
+	if err := st.BurnBootstrapToken(ctx, auth.TokenHash(envToken)); err != nil {
+		t.Errorf("trimmed submission must resolve the staged row: %v", err)
+	}
+}
+
 func TestBootstrapInstalledSystemNeverMints(t *testing.T) {
 	st := bootStore(t)
 	ctx := context.Background()

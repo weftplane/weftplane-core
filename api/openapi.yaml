@@ -1786,6 +1786,27 @@ paths:
   /v1/clusters:
     parameters:
       - $ref: "#/components/parameters/RequestId"
+    get:
+      tags: [fleet]
+      summary: List workload clusters
+      description: |
+        Platform-admin only (the same platform-iam guard family as
+        registration). Agent-connectivity view: every non-revoked cluster
+        with its registry status and last agent sighting.
+      operationId: listClusters
+      x-required-role: PA
+      responses:
+        "200":
+          description: The non-revoked clusters, name-ordered.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ClusterSummary" }
+        default:
+          $ref: "#/components/responses/Problem"
     post:
       tags: [fleet]
       summary: Register a workload cluster (F6)
@@ -2865,3 +2886,11 @@ components:
         labels: { type: object, additionalProperties: true }
         bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only on registration. }
         createdAt: { type: string, format: date-time }
+    ClusterSummary:
+      type: object
+      required: [id, name, status, lastSeen]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string, enum: [registered, connected, unreachable, retired] }
+        lastSeen: { type: [string, "null"], format: date-time, description: Last agent sighting; null until first contact. }
