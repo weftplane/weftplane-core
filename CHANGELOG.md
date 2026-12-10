@@ -3,6 +3,23 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.4 (2026-12-10)
+
+§7.9 enforcement-presence probe TLS trust.
+
+- The probe's `GET /healthz` against `CORE_GATE_URL` now verifies Gate's
+  served chain with the `CORE_GATE_CA` trust anchor (the same PEM the
+  decide channel uses) instead of system roots. Gate's serving cert is
+  signed by the platform CA, so the previous default client failed TLS
+  verification on every properly configured install: `core_policy_admission_present`
+  stayed 0 and Core refused new AgentRelease writes with 503
+  `policy-enforcement-absent` even though the webhook was enforced.
+- Unchanged: an empty `CORE_GATE_URL` still leaves the probe to the VWC
+  service TCP dial; a missing/unparsable CA keeps the system-root client
+  (fail-closed, no insecure skip-verify).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.4`
+
 ## v1.0.3 (2026-12-09)
 
 Install hardening: zero-manual-workaround third-party installs.

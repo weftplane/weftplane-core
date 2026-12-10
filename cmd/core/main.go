@@ -362,14 +362,25 @@ func kubeClient(log *slog.Logger) client.Client {
 }
 
 // gateProbe honors CORE_GATE_URL (an explicit §7.9 endpoint probe — GET
-// healthz); empty leaves the probe to the VWC service dial.
+// healthz); empty leaves the probe to the VWC service dial. Gate's served
+// chain is pinned by CORE_GATE_CA (the same PEM the decide channel verifies
+// with), not a system root: a default client cannot verify it, so §7.9
+// would report enforcement absent while Gate is enforced and Core would
+// refuse new AgentRelease writes.
 func gateProbe() func() error {
 	url := os.Getenv("CORE_GATE_URL")
 	if url == "" {
 		return nil
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if ca := os.Getenv("CORE_GATE_CA"); ca != "" {
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM([]byte(ca)) {
+			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+		}
+	}
+	c := &http.Client{Timeout: 3 * time.Second, Transport: tr}
 	return func() error {
-		c := &http.Client{Timeout: 3 * time.Second}
 		resp, err := c.Get(strings.TrimRight(url, "/") + "/healthz")
 		if err != nil {
 			return err
