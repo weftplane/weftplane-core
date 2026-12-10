@@ -3,6 +3,23 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.5 (2026-12-10)
+
+§7.9 probe CA shape parity.
+
+- The probe now resolves `CORE_GATE_CA` through the same two shapes the
+  decide channel accepts — a PEM body (envFrom) or a mounted-Secret file
+  path — after the same whitespace trim. A path-shaped value previously
+  failed the PEM parse, silently left the system-root client, and
+  reproduced the §7.9 false negative on mounted-Secret installs.
+- The probe transport no longer asserts `http.DefaultTransport`'s type
+  unconditionally (no panic edge if it is replaced); it falls back to a
+  plain transport.
+- Tests cover the path shape, whitespace-wrapped PEM bodies, and the
+  unparsable-CA system-root fallback (fail-closed, no insecure skip).
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.5`
+
 ## v1.0.4 (2026-12-10)
 
 §7.9 enforcement-presence probe TLS trust.

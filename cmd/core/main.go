@@ -372,11 +372,21 @@ func gateProbe() func() error {
 	if url == "" {
 		return nil
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if ca := os.Getenv("CORE_GATE_CA"); ca != "" {
-		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM([]byte(ca)) {
-			tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	tr := &http.Transport{}
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = t.Clone()
+	}
+	// CORE_GATE_CA takes the same two shapes as the decide channel — a PEM
+	// body (envFrom) or a mounted-Secret file path — so resolve it through
+	// loadTLSBytes after the same trim. A missing/unparsable value leaves
+	// the system-root client: the probe then fails verification
+	// (fail-closed), never an insecure skip.
+	if ca := strings.TrimSpace(os.Getenv("CORE_GATE_CA")); ca != "" {
+		if b, err := loadTLSBytes("CORE_GATE_CA", ca); err == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(b) {
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+			}
 		}
 	}
 	c := &http.Client{Timeout: 3 * time.Second, Transport: tr}
