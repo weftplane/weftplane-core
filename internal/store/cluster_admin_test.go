@@ -18,9 +18,13 @@ func TestPGClusterDetailAndRevoke(t *testing.T) {
 
 	name := uniqueName("detail")
 	hash := tokenHash("wfpag_" + UUIDv7())
-	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, json.RawMessage(`{"env":"prod"}`), hash, "wfpag_x", UUIDv7(), time.Hour)
+	createAudit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, json.RawMessage(`{"env":"prod"}`), hash, "wfpag_x", UUIDv7(), time.Hour, createAudit)
 	if err != nil {
 		t.Fatalf("register: %v", err)
+	}
+	if createAudit.ID == "" || createAudit.Action != "cluster.create" || createAudit.ResourceID != c.ID {
+		t.Errorf("cluster.create audit not appended: %+v", createAudit)
 	}
 
 	d, err := st.GetClusterDetailByName(ctx, name)
@@ -79,7 +83,7 @@ func TestPGRotateClusterBootstrapToken(t *testing.T) {
 
 	name := uniqueName("rotate")
 	oldHash := tokenHash("wfpag_" + UUIDv7())
-	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, nil, oldHash, "wfpag_old", UUIDv7(), time.Hour)
+	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, nil, oldHash, "wfpag_old", UUIDv7(), time.Hour, &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()})
 	if err != nil {
 		t.Fatalf("register: %v", err)
 	}
@@ -208,5 +212,44 @@ func TestPGIdentityMappings(t *testing.T) {
 	}
 	if deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{}); err != nil || deleted {
 		t.Errorf("second delete = %v %v, want false", deleted, err)
+	}
+}
+
+// TestPGIdentityMappingDenyRowConflict proves a pre-existing explicit deny
+// row (NULL principal_id) for the principal on another cluster blocks an
+// allow upsert: Gate resolves the principal globally, so an allow row
+// beside a deny row is ambiguous. The deny row must be deleted first.
+func TestPGIdentityMappingDenyRowConflict(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	cluster := uniqueName("denymap")
+	if _, err := st.RegisterCluster(ctx, cluster, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	cluster2 := uniqueName("denymap2")
+	if _, err := st.RegisterCluster(ctx, cluster2, nil); err != nil {
+		t.Fatalf("register cluster2: %v", err)
+	}
+	alice, err := st.UpsertUser(ctx, "https://denymap.example", "alice-"+UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	principal := "system:serviceaccount:default:deny-" + UUIDv7()
+
+	// Seed an explicit deny row on the *other* cluster.
+	if _, err := st.Pool.Exec(ctx, `
+		insert into iam.k8s_identity_mappings (cluster_name, k8s_principal, principal_id, created_by)
+		values ($1, $2, null, $3::uuid)`, cluster2, principal, alice.ID); err != nil {
+		t.Fatalf("seed deny row: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.Pool.Exec(context.Background(),
+			`delete from iam.k8s_identity_mappings where k8s_principal = $1`, principal)
+	})
+
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, principal, alice.ID, alice.ID,
+		&AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}); !errors.Is(err, ErrIdentityMappingConflict) {
+		t.Errorf("upsert over deny row = %v, want ErrIdentityMappingConflict", err)
 	}
 }

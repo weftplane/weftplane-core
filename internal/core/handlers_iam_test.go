@@ -8,6 +8,8 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -111,6 +113,79 @@ func iamDoIdem(f *iamFixture, t *testing.T, method, path, body, userID, key stri
 	w := httptest.NewRecorder()
 	f.handler.ServeHTTP(w, r)
 	return w
+}
+
+// TestSessionCreateReplayOmitsCredentials proves POST /v1/auth/sessions is
+// idempotency-wrapped but its persisted replay body carries no credentials:
+// accessToken/refreshToken are blanked before storage, so a replayed login
+// returns the same 201 with empty credential fields. A client that lost the
+// live response must re-authenticate without the key.
+func TestSessionCreateReplayOmitsCredentials(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kid = "sess-key-1"
+	const iss = "https://idp.sessions.test"
+	const aud = "weftplane-cli"
+	f.s.idp = &OIDCVerifier{
+		Issuer: iss, Audience: aud, client: http.DefaultClient,
+		now: time.Now, ttl: time.Hour, fetched: time.Now(),
+		keys: map[string]verifiedKey{kid: {alg: "RS256", rsa: &key.PublicKey}},
+	}
+
+	idToken := mintIDToken(t, key, kid, nil, map[string]any{
+		"iss": iss, "sub": "idem-" + store.UUIDv7(), "aud": aud,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	})
+	body := `{"idToken":"` + idToken + `","client":"cli"}`
+	idemKey := "sess-" + store.UUIDv7()
+
+	w := iamDoIdem(f, t, http.MethodPost, "/v1/auth/sessions", body, "", idemKey)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("first login: %d %s", w.Code, w.Body.String())
+	}
+	first := iamJSON(t, w)
+	access, _ := first["accessToken"].(string)
+	refresh, _ := first["refreshToken"].(string)
+	if access == "" || refresh == "" {
+		t.Fatalf("live login must carry credentials: %s", w.Body.String())
+	}
+
+	// Replay under the same key: same status, credentials omitted.
+	w = iamDoIdem(f, t, http.MethodPost, "/v1/auth/sessions", body, "", idemKey)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("replay: %d %s", w.Code, w.Body.String())
+	}
+	replay := iamJSON(t, w)
+	if replay["accessToken"] != "" || replay["refreshToken"] != "" {
+		t.Errorf("replay credentials = %v/%v, want empty", replay["accessToken"], replay["refreshToken"])
+	}
+
+	// The persisted row never held the plaintext credentials.
+	h := idempotencyScope(idemKey, "", http.MethodPost, "/v1/auth/sessions")
+	var stored string
+	if err := f.st.Pool.QueryRow(context.Background(),
+		`select response_body::text from iam.idempotency_keys where key_hash = $1`, h[:]).Scan(&stored); err != nil {
+		t.Fatalf("idempotency row: %v", err)
+	}
+	if strings.Contains(stored, access) || strings.Contains(stored, refresh) {
+		t.Errorf("persisted replay body carries plaintext credentials: %s", stored)
+	}
+	var persisted map[string]any
+	if err := json.Unmarshal([]byte(stored), &persisted); err != nil {
+		t.Fatalf("persisted body: %v: %s", err, stored)
+	}
+	if persisted["accessToken"] != "" || persisted["refreshToken"] != "" {
+		t.Errorf("persisted credentials = %v/%v, want empty", persisted["accessToken"], persisted["refreshToken"])
+	}
 }
 
 func iamJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {

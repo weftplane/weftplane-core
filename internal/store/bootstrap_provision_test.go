@@ -331,12 +331,59 @@ func TestPGBootstrapSessionNoProvision(t *testing.T) {
 	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	if _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("skip-"+UUIDv7()), time.Hour); err != nil {
+	if _, _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("skip-"+UUIDv7()), time.Hour, ""); err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
 	var n int
 	if err := st.Pool.QueryRow(ctx,
 		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("default workspace = %d (err %v), want absent with provision=false semantics", n, err)
+	}
+}
+
+// TestPGBootstrapSessionNoProvisionAuditsGrant proves the legacy path's
+// platform-admin grant gets its own write-ahead binding.create row when it
+// is created — the provisioning path's audit behavior, mirrored.
+func TestPGBootstrapSessionNoProvisionAuditsGrant(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	// Drop the singleton bootstrap user's platform grant so this call
+	// creates a fresh one (it re-creates exactly one).
+	if _, err := st.Pool.Exec(ctx, `
+		delete from iam.role_bindings
+		 where scope = 'platform' and subject_type = 'user' and role_name = 'admin'
+		   and subject_id in (select id from iam.users where issuer = $1 and subject = $2)`,
+		bootstrapIssuer, bootstrapSubject); err != nil {
+		t.Fatalf("clear platform grant: %v", err)
+	}
+
+	hash := tokenHash("boot-audit-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	requestID := "req-" + UUIDv7()
+	u, _, au, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("audit-"+UUIDv7()), time.Hour, requestID)
+	if err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if au == nil {
+		t.Fatalf("no binding.create audit returned for the created grant")
+	}
+	if au.Action != "binding.create" || au.ResourceType != "role_binding" ||
+		au.RequestID != requestID || au.ID == "" {
+		t.Errorf("audit = %+v", au)
+	}
+	var outcome string
+	if err := st.Pool.QueryRow(ctx,
+		`select outcome from events.audit_log where id = $1::uuid`, au.ID).Scan(&outcome); err != nil || outcome != "pending" {
+		t.Errorf("audit row outcome = %q (%v), want pending write-ahead", outcome, err)
+	}
+	var n int
+	if err := st.Pool.QueryRow(ctx, `
+		select count(*) from iam.role_bindings
+		 where scope = 'platform' and subject_type = 'user' and role_name = 'admin' and subject_id = $1::uuid`,
+		u.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("platform binding = %d (%v), want 1", n, err)
 	}
 }

@@ -62,12 +62,16 @@ func TestClusterCreatePAOnly(t *testing.T) {
 		t.Errorf("blank name = %d, want 400", w.Code)
 	}
 	// ':' would collide with the /v1/clusters/{name}:rotate-token suffix and
-	// hijack the rotate URL; control characters are unsafe everywhere.
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x:rotate-token"}`, f.pa); w.Code != http.StatusBadRequest {
-		t.Errorf("colon name = %d, want 400", w.Code)
+	// hijack the rotate URL; '/', '%', '?', '#' collide with URL path/query
+	// delimiters (a name containing them is accepted yet unroutable);
+	// control characters are unsafe everywhere.
+	for _, bad := range []string{"x:rotate-token", "foo/bar", "x%2Fy", "x?y", "x#y", "bad\u0001name"} {
+		if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+bad+`"}`, f.pa); w.Code != http.StatusBadRequest {
+			t.Errorf("name %q = %d, want 400", bad, w.Code)
+		}
 	}
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"bad\u0001name"}`, f.pa); w.Code != http.StatusBadRequest {
-		t.Errorf("control-char name = %d, want 400", w.Code)
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x/../y"}`, f.pa); w.Code != http.StatusBadRequest {
+		t.Errorf("path-traversal name = %d, want 400", w.Code)
 	}
 	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x","labels":[]}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("non-object labels = %d, want 400", w.Code)

@@ -259,6 +259,62 @@ func TestBootstrapSessionDisabledUser403(t *testing.T) {
 	}
 }
 
+// TestBootstrapSessionProvisionFalseDisabled403 covers the legacy opt-out
+// path: the disabled-account guard is not bypassed when provision=false, and
+// the token burn rolls back with it.
+func TestBootstrapSessionProvisionFalseDisabled403(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+	ctx := context.Background()
+
+	// Establish the singleton bootstrap user first (the legacy path creates
+	// it), then disable it for the assertion below.
+	first := stageBootstrapToken(t, f.st, time.Hour)
+	if w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+first+`","client":"cli","provision":false}`, ""); w.Code != http.StatusCreated {
+		t.Fatalf("initial bootstrap: %d %s", w.Code, w.Body.String())
+	}
+
+	var uid string
+	if err := f.st.Pool.QueryRow(ctx,
+		`select id::text from iam.users where issuer = $1 and subject = $2`,
+		"https://bootstrap.weftplane.internal", "bootstrap-admin").Scan(&uid); err != nil {
+		t.Fatalf("bootstrap user: %v", err)
+	}
+	if _, err := f.st.SetUserStatus(ctx, uid, "disabled", &store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+		t.Fatalf("disable bootstrap user: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := f.st.SetUserStatus(context.Background(), uid, "active", &store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+			t.Errorf("restore bootstrap user: %v", err)
+		}
+	})
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli","provision":false}`, "")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disabled bootstrap provision=false = %d, want 403: %s", w.Code, w.Body.String())
+	}
+	if m := iamJSON(t, w); !strings.Contains(m["type"].(string), "user-disabled") {
+		t.Errorf("problem type = %v, want user-disabled", m["type"])
+	}
+	var used bool
+	if err := f.st.Pool.QueryRow(ctx,
+		`select used_at is not null from iam.bootstrap_tokens where token_hash = $1`,
+		auth.TokenHash(tok)).Scan(&used); err != nil {
+		t.Fatalf("token state: %v", err)
+	}
+	if used {
+		t.Error("token burned despite the disabled-account rollback")
+	}
+}
+
 func TestBootstrapSessionBurnedAndExpired401(t *testing.T) {
 	f := newIAMFixture(t, nil)
 	resetDefaultWS(t, f.st)
