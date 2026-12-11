@@ -44,6 +44,21 @@ const (
 	agentBootstrapTokenTTL    = 30 * 24 * time.Hour
 )
 
+// validClusterName rejects ':' (which would collide with the
+// /v1/clusters/{name}:rotate-token action suffix) and control characters
+// (unsafe in URLs, logs, and the registry's citext key).
+func validClusterName(name string) bool {
+	if strings.TrimSpace(name) == "" || len(name) > 255 {
+		return false
+	}
+	for _, r := range name {
+		if r == ':' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 type clusterRegistered struct {
 	ID             string          `json:"id"`
 	Name           string          `json:"name"`
@@ -88,9 +103,10 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 		Name   string          `json:"name"`
 		Labels json.RawMessage `json:"labels"`
 	}
-	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Name) == "" || len(req.Name) > 255 {
+	if err := decodeJSON(r, &req); err != nil || !validClusterName(req.Name) {
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type: "validation-failed", Title: "Invalid cluster", Status: http.StatusBadRequest,
+			Detail: "Cluster names must be non-empty, at most 255 bytes, and free of ':' and control characters (':' would collide with the :rotate-token action suffix).",
 		})
 		return
 	}
@@ -322,6 +338,15 @@ func (s *Server) handleIdentityMappingUpsert(w http.ResponseWriter, r *http.Requ
 			Title:  "principalId is not an active user",
 			Detail: "Identity mappings must target an active iam.users row; service accounts and disabled users are refused.",
 			Status: http.StatusUnprocessableEntity,
+		})
+		return
+	}
+	if errors.Is(err, store.ErrIdentityMappingConflict) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type:   "identity-mapping-conflict",
+			Title:  "Kubernetes principal already mapped",
+			Detail: "Identity mappings are global by k8s principal: this principal is already mapped to a different user on another cluster. Delete that mapping first.",
+			Status: http.StatusConflict,
 		})
 		return
 	}

@@ -584,17 +584,45 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
+	// A disabled bootstrap account must not receive a session. Returning
+	// here rolls the token burn back with the rest of the transaction.
+	if u.Status != "active" {
+		return User{}, Session{}, prov, ErrUserDisabled
+	}
 
 	// Idempotent platform grant (§7.5.3): exactly one platform-admin binding
-	// per bootstrap user.
-	if _, err := tx.Exec(ctx, `
+	// per bootstrap user. The NOT-EXISTS guard yields no RETURNING row when
+	// the binding already exists; a created grant gets its own write-ahead
+	// audit row like the workspace/project/binding below.
+	var platformBindingID string
+	err = tx.QueryRow(ctx, `
 		insert into iam.role_bindings (id, scope, role_name, subject_type, subject_id, created_by)
 		select $1::uuid, 'platform', 'admin', 'user', $2::uuid, $2::uuid
 		 where not exists (
 		   select 1 from iam.role_bindings
 		    where scope = 'platform' and subject_type = 'user'
-		      and subject_id = $2::uuid and role_name = 'admin')`,
-		UUIDv7(), u.ID); err != nil {
+		      and subject_id = $2::uuid and role_name = 'admin')
+		returning id::text`,
+		UUIDv7(), u.ID).Scan(&platformBindingID)
+	switch {
+	case err == nil:
+		a := &AuditEntry{
+			ActorType: "user", ActorID: u.ID, RequestID: requestID,
+			Action: "binding.create", ResourceType: "role_binding",
+			ResourceID: platformBindingID,
+			Payload: mustJSON(map[string]any{
+				"scope":   "platform",
+				"role":    map[string]any{"name": "admin"},
+				"subject": map[string]any{"type": "user", "id": u.ID},
+			}),
+		}
+		if err := AppendTx(ctx, tx, a); err != nil {
+			return User{}, Session{}, prov, err
+		}
+		prov.Audits = append(prov.Audits, a)
+	case errors.Is(err, pgx.ErrNoRows):
+		// Binding already present: nothing created, nothing audited.
+	default:
 		return User{}, Session{}, prov, err
 	}
 
@@ -677,9 +705,9 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 }
 
 // provisionWorkspaceTx adopts-or-creates the bootstrap workspace. A
-// soft-deleted "default" is revived: bootstrap must land on a live
-// workspace, and the alternative (leaving it deleted) would strand the
-// project below it.
+// soft-deleted or suspended (status != active) "default" is revived:
+// bootstrap must land on a live workspace, and the alternative (leaving it
+// deleted/suspended) would strand the project below it.
 func provisionWorkspaceTx(ctx context.Context, tx pgx.Tx) (id, status string, err error) {
 	tag, err := tx.Exec(ctx, `
 		insert into iam.workspaces (id, name, display_name, quota, settings)
@@ -692,7 +720,7 @@ func provisionWorkspaceTx(ctx context.Context, tx pgx.Tx) (id, status string, er
 	if !created {
 		if _, err := tx.Exec(ctx, `
 			update iam.workspaces set status = 'active', deleted_at = null, updated_at = now()
-			 where name = 'default' and deleted_at is not null`); err != nil {
+			 where name = 'default' and (deleted_at is not null or status <> 'active')`); err != nil {
 			return "", "", err
 		}
 	}
@@ -708,8 +736,8 @@ func provisionWorkspaceTx(ctx context.Context, tx pgx.Tx) (id, status string, er
 
 // provisionProjectTx adopts-or-creates project "default" in the workspace.
 // The namespace is the deterministic §4.1 mint, so a same-name recreate
-// resolves to the same row; a soft-deleted row is revived for the same
-// reason as the workspace.
+// resolves to the same row; a soft-deleted or suspended row is revived for
+// the same reason as the workspace.
 func provisionProjectTx(ctx context.Context, tx pgx.Tx, workspaceID string) (id, namespace, status string, err error) {
 	var wsName string
 	if err := tx.QueryRow(ctx,
@@ -728,7 +756,8 @@ func provisionProjectTx(ctx context.Context, tx pgx.Tx, workspaceID string) (id,
 	if !created {
 		if _, err := tx.Exec(ctx, `
 			update iam.projects set status = 'active', deleted_at = null
-			 where workspace_id = $1::uuid and name = 'default' and deleted_at is not null`,
+			 where workspace_id = $1::uuid and name = 'default'
+			   and (deleted_at is not null or status <> 'active')`,
 			workspaceID); err != nil {
 			return "", "", "", err
 		}

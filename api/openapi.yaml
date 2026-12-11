@@ -1896,6 +1896,10 @@ paths:
         validity, SHA-256 at rest). The new token is returned exactly once
         and must be staged before the Agent re-registers. Missing or
         retired clusters are 404.
+
+        Idempotent replays omit the one-time token: `bootstrapToken` is
+        empty (`""`) on a replayed 201 — the plaintext token is never
+        persisted in the 24 h idempotency store.
       operationId: rotateClusterToken
       x-required-role: PA
       parameters:
@@ -1923,11 +1927,15 @@ paths:
       tags: [fleet]
       summary: List identity mappings
       description: |
-        Platform-admin only. Lists the cluster's Kubernetes-principal →
-        Core-user mappings, oldest-first. A missing cluster is 404.
+        Platform-admin only. Lists the Kubernetes-principal → Core-user
+        rows recorded for this cluster, ordered by `k8sPrincipal`
+        (ascending). A missing cluster is 404.
 
-        Gate resolves mappings by k8s principal alone; `cluster_name` is
-        recorded for provenance and is not part of the lookup key.
+        Mappings are global by k8s principal: Gate resolves them by
+        principal alone and `cluster_name` is provenance, not a lookup
+        scope. The list therefore shows only rows recorded against this
+        cluster, while the same principal may also appear under other
+        clusters for the same user.
       operationId: listIdentityMappings
       x-required-role: PA
       responses:
@@ -1948,11 +1956,17 @@ paths:
       tags: [fleet]
       summary: Upsert an identity mapping
       description: |
-        Platform-admin only. Creates or overwrites the mapping for
+        Platform-admin only. Creates or overwrites the row for
         (`cluster_name`, `k8s_principal`). `principalId` must name an
         active human user (`iam.users`); disabled users and service
         accounts are refused with 422 `invalid-principal`. A missing
         cluster is 404.
+
+        Mappings are global by k8s principal (Gate ignores
+        `cluster_name`): mapping a principal already bound to a different
+        user on any cluster is 409 `identity-mapping-conflict`; mapping it
+        to the same user on another cluster is idempotent. The named
+        cluster is recorded as provenance only.
       operationId: upsertIdentityMapping
       x-required-role: PA
       parameters:
@@ -1971,6 +1985,8 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/IdentityMapping" }
         "404":
+          $ref: "#/components/responses/Problem"
+        "409":
           $ref: "#/components/responses/Problem"
         "422":
           $ref: "#/components/responses/Problem"
@@ -1994,9 +2010,13 @@ paths:
       tags: [fleet]
       summary: Delete an identity mapping
       description: |
-        Platform-admin only. Removes the mapping for the given k8s
-        principal. Idempotent: an absent mapping is also 204 (no audit
-        row). A missing cluster is 404.
+        Platform-admin only. Removes EVERY row for the given k8s principal
+        across all clusters — mappings are global by principal, so a
+        per-cluster delete would leave the principal mapped elsewhere and
+        Gate would still resolve it. The audit payload records the removed
+        clusters and user ids. Idempotent: an absent mapping is also 204
+        (no audit row). The `{name}` cluster must exist (404 otherwise) and
+        is recorded as the management-view anchor, not a delete scope.
       operationId: deleteIdentityMapping
       x-required-role: PA
       parameters:
@@ -3098,7 +3118,13 @@ components:
       type: object
       required: [name]
       properties:
-        name: { type: string, maxLength: 255, description: Cluster name (citext-unique); the Agent's cluster.name default. }
+        name:
+          type: string
+          maxLength: 255
+          description: |
+            Cluster name (citext-unique); the Agent's cluster.name default.
+            ':' and control characters are rejected: ':' would collide with
+            the `/v1/clusters/{name}:rotate-token` action suffix.
         labels:
           type: object
           additionalProperties: true
@@ -3111,7 +3137,12 @@ components:
         name: { type: string }
         status: { type: string, enum: [registered, connected, unreachable, retired] }
         labels: { type: object, additionalProperties: true }
-        bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only on registration. }
+        bootstrapToken:
+          type: string
+          description: |
+            One-time wfp_abt_ token; returned only on registration.
+            Idempotent replays return an empty string — the plaintext
+            token is never persisted in the replay store.
         createdAt: { type: string, format: date-time }
     ClusterSummary:
       type: object
@@ -3135,7 +3166,12 @@ components:
       type: object
       required: [bootstrapToken, expiresAt]
       properties:
-        bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only once, on rotation. }
+        bootstrapToken:
+          type: string
+          description: |
+            One-time wfp_abt_ token; returned only once, on rotation.
+            Idempotent replays return an empty string — the plaintext
+            token is never persisted in the replay store.
         expiresAt: { type: string, format: date-time }
     IdentityMapping:
       type: object

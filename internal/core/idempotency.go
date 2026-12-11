@@ -65,6 +65,12 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if replay != nil {
+			// A 204 replay carries no body (the stored "null" is a
+			// settlement marker, not response content).
+			if replay.Status == http.StatusNoContent {
+				w.WriteHeader(replay.Status)
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(replay.Status)
 			_, _ = w.Write(replay.Body)
@@ -77,12 +83,37 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 		if status == 0 {
 			status = http.StatusOK
 		}
-		// Persist only JSON results that fit the cap — replays must be
-		// byte-faithful, and jsonb holds exactly that.
-		if bw.body != nil && json.Valid(bw.body) {
-			_ = s.idem.CompleteIdempotent(r.Context(), keyHash[:], status, bw.body)
+		switch {
+		case len(bw.body) > 0 && json.Valid(bw.body):
+			// Persist only JSON results that fit the cap — replays must be
+			// byte-faithful, and jsonb holds exactly that. One-time tokens
+			// are blanked first: the replay row lives 24 h in plaintext.
+			_ = s.idem.CompleteIdempotent(r.Context(), keyHash[:], status, scrubOneTimeSecrets(bw.body))
+		case status >= 200 && status < 300 && len(bw.body) == 0:
+			// Empty-body success (204): settle with JSON null so a retry
+			// replays the status instead of seeing an in-flight claim.
+			_ = s.idem.CompleteIdempotent(r.Context(), keyHash[:], status, []byte("null"))
 		}
 	}
+}
+
+// scrubOneTimeSecrets blanks top-level one-time token fields before the
+// response body is persisted (§7.1: tokens are SHA-256 at rest). The live
+// response still carries the token; only idempotent replays omit it.
+func scrubOneTimeSecrets(body []byte) []byte {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return body
+	}
+	if _, ok := obj["bootstrapToken"]; !ok {
+		return body
+	}
+	obj["bootstrapToken"] = json.RawMessage(`""`)
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // idempotencyScope is the §4.1 key scope: sha256(key + principal + method

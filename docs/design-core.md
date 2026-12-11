@@ -489,7 +489,8 @@ Auth/scope column shows minimum role required; all roles are evaluated per §6.2
 | `/v1/platform/webhook_subscriptions` | GET · POST · PATCH · DELETE | PA | Platform events |
 | `/v1/workspaces/{workspace}/events` · `/v1/events` | GET | V · PA | Events feed (cursor, `type`/`since` filters) |
 | `/v1/clusters` · `/v1/clusters/{name}` | GET · POST · GET · DELETE | PA | POST returns one-time bootstrap token (§6.6); DELETE/retire immediately revokes the cluster's tokens and cert via the revocation list (§6.6, §7.1) |
-| `/v1/clusters/{name}:rotate-token` | POST | PA | Replacement one-time token |
+| `/v1/clusters/{name}:rotate-token` | POST | PA | Replacement one-time token; idempotent replays omit the plaintext |
+| `/v1/clusters/{name}/identity_mappings` · `…/{principal}` | GET · POST · DELETE | PA | Mappings keyed globally by k8s principal (Gate ignores `cluster_name`); POST refuses a principal mapped to a different user (409), DELETE removes every cluster's rows |
 | `/.well-known/jwks.json` | GET | public | Core token-signing keys |
 | `/healthz` · `/readyz` · `/metrics` (8081) | GET | ops | liveness / readiness (DB + informer sync) / Prometheus |
 
@@ -835,7 +836,7 @@ Durable enforcement (beyond per-pod counters) is quota- and revocation-based (§
 
 1. On startup with empty `iam.users` and no active bootstrap token: Core generates a 256-bit token, stores its hash in `iam.bootstrap_tokens` (24 h expiry), and writes the plaintext **only** to a K8s Secret `weftplane-core-bootstrap` — never to logs or events.
 2. Platform engineer retrieves it (`kubectl get secret … -o jsonpath=…`) and runs `wftctl login --bootstrap-token …` (or `POST /v1/auth/bootstrap/session`).
-3. The resulting session holds a **platform-admin binding** but no other powers until used: it must create the first workspace and a human admin binding; the bootstrap token burns on first session creation.
+3. The resulting session holds a **platform-admin binding**. By default (`provision: true`, the default on `POST /v1/auth/bootstrap/session`) the same transaction that burns the token also upserts the bootstrap admin, creates-or-adopts workspace `default` and project `default` (reviving a soft-deleted or suspended `default` to active), and grants the bootstrap user workspace-scope `admin` on `default` — the install is usable immediately without a second manual bootstrap. Each created resource gets a write-ahead audit row (`workspace.create`, `project.create`, `binding.create`), including the platform-admin grant. `provision: false` keeps the minimal path (platform-admin binding only). The bootstrap token burns on first session creation; any provisioning failure — including a disabled bootstrap account — rolls the burn back, so the token remains usable.
 4. Alternative for GitOps-style installs: `WEFT_BOOTSTRAP_TOKEN` env, chart-managed **as a Secret reference** (`secretKeyRef`) — never a plaintext value in values.yaml or a plain env entry; same single-use burn semantics.
 5. Least-privilege defaults thereafter: new users get **no** bindings until an admin binds them; SAs get none; workspace creation is platform-admin-only.
 

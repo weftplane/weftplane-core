@@ -371,6 +371,14 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
 		return
 	}
+	if errors.Is(err, store.ErrUserDisabled) {
+		// The token burn rolled back with the refused session; the token
+		// stays usable once the account is re-enabled.
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "user-disabled", Title: "Account is disabled", Status: http.StatusForbidden,
+		})
+		return
+	}
 	if err != nil {
 		internal(w, r)
 		return

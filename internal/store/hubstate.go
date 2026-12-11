@@ -650,10 +650,16 @@ func (s *Store) RevokeClusterByName(ctx context.Context, name string, audit *Aud
 	if revoked {
 		return clusterID, true, nil
 	}
-	if _, err := tx.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		update iam.clusters set revoked_at = now(), status = 'retired'
-		 where id = $1::uuid and revoked_at is null`, clusterID); err != nil {
+		 where id = $1::uuid and revoked_at is null`, clusterID)
+	if err != nil {
 		return "", false, err
+	}
+	if tag.RowsAffected() == 0 {
+		// Lost the race: a concurrent revoke committed between the probe
+		// and this update. No mutation happened here, so no audit row.
+		return clusterID, true, nil
 	}
 	if _, err := tx.Exec(ctx, `
 		update iam.agent_bootstrap_tokens set revoked_at = now()
@@ -686,9 +692,11 @@ func (s *Store) RotateClusterBootstrapToken(ctx context.Context, name string, to
 	}
 	defer tx.Rollback(ctx)
 
+	// Lock the cluster row so concurrent rotates serialize: without it two
+	// transactions can each revoke the other's freshly minted token.
 	var revoked bool
 	err = tx.QueryRow(ctx,
-		`select id::text, revoked_at is not null from iam.clusters where name = $1`, name).
+		`select id::text, revoked_at is not null from iam.clusters where name = $1 for update`, name).
 		Scan(&clusterID, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", time.Time{}, ErrNotFound
@@ -731,6 +739,11 @@ func (s *Store) RotateClusterBootstrapToken(ctx context.Context, name string, to
 // iam.users row. Service accounts and disabled users cannot be mapped.
 var ErrInvalidPrincipal = errors.New("store: identity mapping principal is not an active user")
 
+// ErrIdentityMappingConflict: the k8s principal is already mapped to a
+// different user on some cluster. Mappings are global by principal (the
+// Gate lookup ignores cluster_name), so two users cannot share one.
+var ErrIdentityMappingConflict = errors.New("store: k8s principal already mapped to a different user")
+
 // IdentityMapping is one iam.k8s_identity_mappings row. PrincipalID is nil
 // for an explicit deny row (Gate treats NULL as deny); API-created rows
 // always carry an active user.
@@ -766,13 +779,28 @@ func (s *Store) ListIdentityMappings(ctx context.Context, clusterName string) ([
 	return out, rows.Err()
 }
 
-// UpsertIdentityMapping maps a k8s principal to an active platform user,
-// upserting on (cluster_name, k8s_principal). The principal must be an
-// active iam.users row — a service-account id never resolves there, and a
-// disabled user is refused ErrInvalidPrincipal. Audited.
+// UpsertIdentityMapping maps a k8s principal to an active platform user.
+// Mappings are global by principal: the Gate lookup ignores cluster_name,
+// so the same principal may be recorded on several clusters only for the
+// same user; a different user is ErrIdentityMappingConflict (the API maps
+// it to 409). The principal must be an active iam.users row — a
+// service-account id never resolves there, and a disabled user is refused
+// ErrInvalidPrincipal. Audited.
 func (s *Store) UpsertIdentityMapping(ctx context.Context, clusterName, k8sPrincipal, principalID, createdBy string, audit *AuditEntry) (IdentityMapping, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return IdentityMapping{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize same-principal upserts so the global conflict check cannot
+	// race a concurrent mapping of this principal to another user.
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, k8sPrincipal); err != nil {
+		return IdentityMapping{}, err
+	}
+
 	var status string
-	err := s.Pool.QueryRow(ctx,
+	err = tx.QueryRow(ctx,
 		`select status from iam.users where id = $1::uuid`, principalID).Scan(&status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return IdentityMapping{}, ErrInvalidPrincipal
@@ -784,11 +812,17 @@ func (s *Store) UpsertIdentityMapping(ctx context.Context, clusterName, k8sPrinc
 		return IdentityMapping{}, ErrInvalidPrincipal
 	}
 
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
+	var conflicting string
+	err = tx.QueryRow(ctx, `
+		select principal_id::text from iam.k8s_identity_mappings
+		 where k8s_principal = $1 and principal_id is not null and principal_id <> $2::uuid
+		 limit 1`, k8sPrincipal, principalID).Scan(&conflicting)
+	if err == nil {
+		return IdentityMapping{}, ErrIdentityMappingConflict
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return IdentityMapping{}, err
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
 
 	var m IdentityMapping
 	err = tx.QueryRow(ctx, `
@@ -815,10 +849,13 @@ func (s *Store) UpsertIdentityMapping(ctx context.Context, clusterName, k8sPrinc
 	return m, tx.Commit(ctx)
 }
 
-// DeleteIdentityMapping removes the mapping for the URL-decoded principal.
-// Absent is (false, nil) → 204 with no audit row (nothing changed);
-// audited on the actual delete. The handler resolves the cluster first, so
-// a missing cluster never reaches this method.
+// DeleteIdentityMapping removes every row for the URL-decoded principal
+// across all clusters: mappings are global by principal (the Gate lookup
+// ignores cluster_name), so deleting only the named cluster's row would
+// leave the principal mapped elsewhere — a misleading per-cluster claim.
+// The audit payload records the clusters and user ids removed. Absent is
+// (false, nil) → 204 with no audit row. The handler resolves the cluster
+// first, so a missing cluster never reaches this method.
 func (s *Store) DeleteIdentityMapping(ctx context.Context, clusterName, k8sPrincipal string, audit *AuditEntry) (bool, error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -826,20 +863,44 @@ func (s *Store) DeleteIdentityMapping(ctx context.Context, clusterName, k8sPrinc
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, `
+	rows, err := tx.Query(ctx, `
 		delete from iam.k8s_identity_mappings
-		 where cluster_name = $1 and k8s_principal = $2`, clusterName, k8sPrincipal)
+		 where k8s_principal = $1
+		returning cluster_name, principal_id::text`, k8sPrincipal)
 	if err != nil {
 		return false, err
 	}
-	if tag.RowsAffected() == 0 {
+	clusters := []string{}
+	principalIDs := []string{}
+	seenID := map[string]bool{}
+	for rows.Next() {
+		var cluster string
+		var pid *string
+		if err := rows.Scan(&cluster, &pid); err != nil {
+			rows.Close()
+			return false, err
+		}
+		clusters = append(clusters, cluster)
+		if pid != nil && !seenID[*pid] {
+			seenID[*pid] = true
+			principalIDs = append(principalIDs, *pid)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(clusters) == 0 {
 		return false, nil
 	}
 
 	audit.Action = "identity_mapping.delete"
 	audit.ResourceType = "identity_mapping"
 	audit.ResourceID = clusterName + "/" + k8sPrincipal
-	audit.Payload = mustJSON(map[string]any{"cluster": clusterName, "k8sPrincipal": k8sPrincipal})
+	audit.Payload = mustJSON(map[string]any{
+		"cluster": clusterName, "k8sPrincipal": k8sPrincipal,
+		"clusters": clusters, "principalIds": principalIDs,
+	})
 	if err := AppendTx(ctx, tx, audit); err != nil {
 		return false, err
 	}
