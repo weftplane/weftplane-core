@@ -446,7 +446,7 @@ Growth bound: `events.agent_desired_state` grows unbounded otherwise — a GC jo
 
 - Pagination: opaque cursor `?cursor=…&limit=…` (default 50, max 500). Cursor = base64url JSON `{"k":"<last sort key>","i":"<last id>","d":"next"}`. Every list response: `{"items":[…], "nextCursor":"…", "totalEstimate": 1234}`.
 - Field selection `?fields=`; sorting `?sort=-createdAt` on documented fields.
-- `Idempotency-Key`: honored on all unsafe methods; retried writes replay the original result for 24 h (§4.1 `iam.idempotency_keys`); key scoped to (principal, method, path).
+- `Idempotency-Key`: honored on all unsafe methods; retried writes replay the original result for 24 h (§4.1 `iam.idempotency_keys`); key scoped to (principal, method, path). A replayed response body never carries one-time credentials (`bootstrapToken`, `accessToken`, `refreshToken`, `token`): those fields are blanked before the replay row is persisted, so a client that lost the live response (e.g. a login replay) must re-authenticate without the key.
 - Every response carries `X-Request-Id` (echoed or generated); W3C `traceparent` propagated to Registry/Gate calls.
 - Authn: `Authorization: Bearer` — Core-signed access JWT (15 min, `aud=weftplane-core`), or `wfp_…` api token, or bootstrap token (bootstrap endpoints only). No cookies for API auth → CSRF N/A.
 
@@ -489,7 +489,8 @@ Auth/scope column shows minimum role required; all roles are evaluated per §6.2
 | `/v1/platform/webhook_subscriptions` | GET · POST · PATCH · DELETE | PA | Platform events |
 | `/v1/workspaces/{workspace}/events` · `/v1/events` | GET | V · PA | Events feed (cursor, `type`/`since` filters) |
 | `/v1/clusters` · `/v1/clusters/{name}` | GET · POST · GET · DELETE | PA | POST returns one-time bootstrap token (§6.6); DELETE/retire immediately revokes the cluster's tokens and cert via the revocation list (§6.6, §7.1) |
-| `/v1/clusters/{name}:rotate-token` | POST | PA | Replacement one-time token |
+| `/v1/clusters/{name}:rotate-token` | POST | PA | Replacement one-time token; idempotent replays omit the plaintext |
+| `/v1/clusters/{name}/identity_mappings` · `…/{principal}` | GET · POST · DELETE | PA | Mappings keyed globally by k8s principal (Gate ignores `cluster_name`); POST refuses a principal mapped to a different user **or carrying an explicit deny row** (409 — delete first), DELETE removes every cluster's rows |
 | `/.well-known/jwks.json` | GET | public | Core token-signing keys |
 | `/healthz` · `/readyz` · `/metrics` (8081) | GET | ops | liveness / readiness (DB + informer sync) / Prometheus |
 
@@ -801,6 +802,8 @@ Least-privilege defaults are baked in throughout (§5.4, §7.4, §7.5).
 
 Session revocation: `DELETE /v1/auth/sessions/{id}` (or user disable) sets `revoked_at`; access-JWT rejection uses a sid-denylist cache (10 s staleness bound) checked at authn; refresh is always DB-checked.
 
+Idempotent replay bodies (§5.1, 24 h) are persisted with `accessToken`, `refreshToken`, `bootstrapToken`, and `token` blanked: plaintext credentials are SHA-256 at rest and never sit in `iam.idempotency_keys`.
+
 Concurrent refreshes on one family must not present as theft: a **one-time reuse-grace window of ≤ 30 s per family** (plus per-family refresh serialization) applies before the family-kill fires, so the loser of two racing refreshes (CLI retry, shared device) is not treated as reuse.
 
 ### 7.2 JWKS and signing keys
@@ -835,7 +838,7 @@ Durable enforcement (beyond per-pod counters) is quota- and revocation-based (§
 
 1. On startup with empty `iam.users` and no active bootstrap token: Core generates a 256-bit token, stores its hash in `iam.bootstrap_tokens` (24 h expiry), and writes the plaintext **only** to a K8s Secret `weftplane-core-bootstrap` — never to logs or events.
 2. Platform engineer retrieves it (`kubectl get secret … -o jsonpath=…`) and runs `wftctl login --bootstrap-token …` (or `POST /v1/auth/bootstrap/session`).
-3. The resulting session holds a **platform-admin binding** but no other powers until used: it must create the first workspace and a human admin binding; the bootstrap token burns on first session creation.
+3. The resulting session holds a **platform-admin binding**. By default (`provision: true`, the default on `POST /v1/auth/bootstrap/session`) the same transaction that burns the token also upserts the bootstrap admin, creates-or-adopts workspace `default` and project `default` (reviving a soft-deleted or suspended `default` to active), and grants the bootstrap user workspace-scope `admin` on `default` — the install is usable immediately without a second manual bootstrap. Each created resource gets a write-ahead audit row (`workspace.create`, `project.create`, `binding.create`), including the platform-admin grant. `provision: false` keeps the minimal path (platform-admin binding only). The bootstrap token burns on first session creation; any provisioning failure — including a disabled bootstrap account — rolls the burn back, so the token remains usable.
 4. Alternative for GitOps-style installs: `WEFT_BOOTSTRAP_TOKEN` env, chart-managed **as a Secret reference** (`secretKeyRef`) — never a plaintext value in values.yaml or a plain env entry; same single-use burn semantics.
 5. Least-privilege defaults thereafter: new users get **no** bindings until an admin binds them; SAs get none; workspace creation is platform-admin-only.
 

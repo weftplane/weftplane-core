@@ -16,6 +16,16 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+// specRouteAliases bridges the one documented op Go's ServeMux cannot
+// express verbatim: a wildcard may not share a segment with a literal
+// suffix, so `POST /v1/clusters/{name}:rotate-token` is registered as the
+// single-segment pattern `POST /v1/clusters/{clusterAction}` and the
+// handler splits the `:rotate-token` suffix. Both tripwires consult this
+// map so the alias is the only permitted spelling difference.
+var specRouteAliases = map[string]string{
+	"POST /v1/clusters/{name}:rotate-token": "POST /v1/clusters/{clusterAction}",
+}
+
 func TestRoutesConformToOpenAPI(t *testing.T) {
 	doc, err := os.ReadFile("../../api/openapi.yaml")
 	if err != nil {
@@ -42,7 +52,17 @@ func TestRoutesConformToOpenAPI(t *testing.T) {
 		t.Fatal("no routes registered — wiring broke")
 	}
 	for _, pat := range rec.patterns {
-		if !specRoutes[pat] {
+		if specRoutes[pat] {
+			continue
+		}
+		aliased := false
+		for specOp, routeOp := range specRouteAliases {
+			if routeOp == pat && specRoutes[specOp] {
+				aliased = true
+				break
+			}
+		}
+		if !aliased {
 			t.Errorf("route %q is not in api/openapi.yaml (method+path)", pat)
 		}
 	}
@@ -103,7 +123,7 @@ func TestOpenAPIPathsAllRegistered(t *testing.T) {
 				continue // parameters, summaries, x- extensions
 			}
 			op := strings.ToUpper(m) + " " + path
-			if routed[op] {
+			if routed[op] || routed[specRouteAliases[op]] {
 				continue
 			}
 			if reason, ok := deferredSpecOps[op]; ok {

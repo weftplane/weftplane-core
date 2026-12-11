@@ -232,7 +232,7 @@ func TestPGBootstrapSession(t *testing.T) {
 	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
 		t.Fatalf("create token: %v", err)
 	}
-	u, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("brt"), time.Hour)
+	u, _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("brt"), time.Hour, "")
 	if err != nil {
 		t.Fatalf("bootstrap: %v", err)
 	}
@@ -251,7 +251,7 @@ func TestPGBootstrapSession(t *testing.T) {
 	}
 
 	// Single-use: the burned token is refused and grants nothing further.
-	if _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("brt2"), time.Hour); !errors.Is(err, ErrUnknownToken) {
+	if _, _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("brt2"), time.Hour, ""); !errors.Is(err, ErrUnknownToken) {
 		t.Errorf("reused bootstrap token = %v, want ErrUnknownToken", err)
 	}
 	if err := st.Pool.QueryRow(ctx,
@@ -265,7 +265,7 @@ func TestPGBootstrapSession(t *testing.T) {
 	if _, _, err := st.CreateBootstrapToken(ctx, expired, -time.Minute); err != nil {
 		t.Fatalf("create expired token: %v", err)
 	}
-	if _, _, err := st.BootstrapSession(ctx, expired, "cli", nil, tokenHash("brt3"), time.Hour); !errors.Is(err, ErrUnknownToken) {
+	if _, _, _, err := st.BootstrapSession(ctx, expired, "cli", nil, tokenHash("brt3"), time.Hour, ""); !errors.Is(err, ErrUnknownToken) {
 		t.Errorf("expired bootstrap = %v, want ErrUnknownToken", err)
 	}
 	if err := st.Pool.QueryRow(ctx,

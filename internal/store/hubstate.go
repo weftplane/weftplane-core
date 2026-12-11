@@ -76,8 +76,9 @@ func (s *Store) RegisterCluster(ctx context.Context, name string, labels json.Ra
 // one-time bootstrap token in a single transaction (POST /v1/clusters,
 // F-fleet-1). The raw token never returns from the store; only the hash
 // is persisted (§7.1). Atomic because a row-without-token register would
-// 409 every retry with no delete route to recover through.
-func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration) (Cluster, error) {
+// 409 every retry with no delete route to recover through. A write-ahead
+// cluster.create audit row rides in the same tx.
+func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration, audit *AuditEntry) (Cluster, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return Cluster{}, err
@@ -101,6 +102,13 @@ func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name stri
 		insert into iam.agent_bootstrap_tokens (id, cluster_id, token_hash, token_prefix, issued_by, expires_at)
 		values ($1::uuid, $2::uuid, $3, $4, $5::uuid, now() + make_interval(secs => $6))`,
 		UUIDv7(), c.ID, tokenHash, tokenPrefix, issuedBy, tokenTTL.Seconds()); err != nil {
+		return Cluster{}, err
+	}
+	audit.Action = "cluster.create"
+	audit.ResourceType = "cluster"
+	audit.ResourceID = c.ID
+	audit.Payload = mustJSON(map[string]any{"name": name})
+	if err := AppendTx(ctx, tx, audit); err != nil {
 		return Cluster{}, err
 	}
 	return c, tx.Commit(ctx)
@@ -592,4 +600,328 @@ func (s *Store) PruneExpiredLeases(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
+}
+
+// ---- cluster lifecycle (GET/DELETE/{name}, :rotate-token) ----
+
+// ClusterDetail is the GET /v1/clusters/{name} render: registry identity,
+// labels, and the last sighting. RevokedAt lets the handler render a
+// retired row honestly rather than pretending it never existed.
+type ClusterDetail struct {
+	ID         string
+	Name       string
+	Status     string
+	Labels     json.RawMessage
+	LastSeenAt *time.Time
+	RevokedAt  *time.Time
+	CreatedAt  time.Time
+}
+
+// GetClusterDetailByName resolves one cluster's detail row; a missing name
+// is ErrNotFound. Revoked rows are returned (status retired) — the handler
+// decides whether to render or hide them.
+func (s *Store) GetClusterDetailByName(ctx context.Context, name string) (ClusterDetail, error) {
+	var d ClusterDetail
+	err := s.Pool.QueryRow(ctx, `
+		select id::text, name, status, labels, last_seen_at, revoked_at, created_at
+		  from iam.clusters where name = $1`, name).
+		Scan(&d.ID, &d.Name, &d.Status, &d.Labels, &d.LastSeenAt, &d.RevokedAt, &d.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ClusterDetail{}, ErrNotFound
+	}
+	return d, err
+}
+
+// RevokeClusterByName retires the cluster and revokes its unused bootstrap
+// tokens in one transaction (design-core §6.6, §7.1): a revoked agent can
+// neither re-register nor renew, and the per-frame revocation check sees
+// revoked_at on the next control-stream message. Idempotent: an
+// already-revoked cluster reports alreadyRevoked with no mutation and no
+// audit row. ErrNotFound when the name resolves nothing.
+func (s *Store) RevokeClusterByName(ctx context.Context, name string, audit *AuditEntry) (clusterID string, alreadyRevoked bool, err error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback(ctx)
+
+	var revoked bool
+	err = tx.QueryRow(ctx,
+		`select id::text, revoked_at is not null from iam.clusters where name = $1`, name).
+		Scan(&clusterID, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, ErrNotFound
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if revoked {
+		return clusterID, true, nil
+	}
+	tag, err := tx.Exec(ctx, `
+		update iam.clusters set revoked_at = now(), status = 'retired'
+		 where id = $1::uuid and revoked_at is null`, clusterID)
+	if err != nil {
+		return "", false, err
+	}
+	if tag.RowsAffected() == 0 {
+		// Lost the race: a concurrent revoke committed between the probe
+		// and this update. No mutation happened here, so no audit row.
+		return clusterID, true, nil
+	}
+	if _, err := tx.Exec(ctx, `
+		update iam.agent_bootstrap_tokens set revoked_at = now()
+		 where cluster_id = $1::uuid and revoked_at is null and used_at is null`,
+		clusterID); err != nil {
+		return "", false, err
+	}
+
+	audit.Action = "cluster.delete"
+	audit.ResourceType = "cluster"
+	audit.ResourceID = clusterID
+	if len(audit.Payload) == 0 {
+		audit.Payload = mustJSON(map[string]any{"name": name})
+	}
+	if err := AppendTx(ctx, tx, audit); err != nil {
+		return "", false, err
+	}
+	return clusterID, false, tx.Commit(ctx)
+}
+
+// RotateClusterBootstrapToken replaces the cluster's one-time bootstrap
+// token (§7.1): prior unused tokens are revoked and a fresh one staged in
+// the same transaction, so the old credential dies exactly when the new
+// one becomes usable. A missing or revoked cluster is ErrNotFound (no
+// token for an offboarded agent).
+func (s *Store) RotateClusterBootstrapToken(ctx context.Context, name string, tokenHash []byte, tokenPrefix, issuedBy string, ttl time.Duration, audit *AuditEntry) (clusterID string, expiresAt time.Time, err error) {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Lock the cluster row so concurrent rotates serialize: without it two
+	// transactions can each revoke the other's freshly minted token.
+	var revoked bool
+	err = tx.QueryRow(ctx,
+		`select id::text, revoked_at is not null from iam.clusters where name = $1 for update`, name).
+		Scan(&clusterID, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if revoked {
+		return "", time.Time{}, ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		update iam.agent_bootstrap_tokens set revoked_at = now()
+		 where cluster_id = $1::uuid and revoked_at is null and used_at is null`,
+		clusterID); err != nil {
+		return "", time.Time{}, err
+	}
+	if err := tx.QueryRow(ctx, `
+		insert into iam.agent_bootstrap_tokens (id, cluster_id, token_hash, token_prefix, issued_by, expires_at)
+		values ($1::uuid, $2::uuid, $3, $4, $5::uuid, now() + make_interval(secs => $6))
+		returning expires_at`,
+		UUIDv7(), clusterID, tokenHash, tokenPrefix, issuedBy, ttl.Seconds()).Scan(&expiresAt); err != nil {
+		return "", time.Time{}, err
+	}
+
+	audit.Action = "cluster.rotate_token"
+	audit.ResourceType = "cluster"
+	audit.ResourceID = clusterID
+	if len(audit.Payload) == 0 {
+		audit.Payload = mustJSON(map[string]any{"name": name})
+	}
+	if err := AppendTx(ctx, tx, audit); err != nil {
+		return "", time.Time{}, err
+	}
+	return clusterID, expiresAt, tx.Commit(ctx)
+}
+
+// ---- cluster identity mappings (PA management surface) ----
+
+// ErrInvalidPrincipal: an identity mapping target is not an active
+// iam.users row. Service accounts and disabled users cannot be mapped.
+var ErrInvalidPrincipal = errors.New("store: identity mapping principal is not an active user")
+
+// ErrIdentityMappingConflict: the k8s principal is already mapped to a
+// different user on some cluster. Mappings are global by principal (the
+// Gate lookup ignores cluster_name), so two users cannot share one.
+var ErrIdentityMappingConflict = errors.New("store: k8s principal already mapped to a different user")
+
+// IdentityMapping is one iam.k8s_identity_mappings row. PrincipalID is nil
+// for an explicit deny row (Gate treats NULL as deny); API-created rows
+// always carry an active user.
+type IdentityMapping struct {
+	ClusterName  string
+	K8sPrincipal string
+	PrincipalID  *string
+	CreatedAt    time.Time
+}
+
+// ListIdentityMappings returns the cluster's mappings in principal order.
+// Note: the Gate lookup (LookupK8sIdentity) ignores cluster_name — the
+// wire contract carries no cluster field — so these rows scope the
+// management view, not the admission decision.
+func (s *Store) ListIdentityMappings(ctx context.Context, clusterName string) ([]IdentityMapping, error) {
+	rows, err := s.Pool.Query(ctx, `
+		select cluster_name, k8s_principal, principal_id::text, created_at
+		  from iam.k8s_identity_mappings
+		 where cluster_name = $1
+		 order by k8s_principal`, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []IdentityMapping{}
+	for rows.Next() {
+		var m IdentityMapping
+		if err := rows.Scan(&m.ClusterName, &m.K8sPrincipal, &m.PrincipalID, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// UpsertIdentityMapping maps a k8s principal to an active platform user.
+// Mappings are global by principal: the Gate lookup ignores cluster_name,
+// so the same principal may be recorded on several clusters only for the
+// same user; a different user is ErrIdentityMappingConflict (the API maps
+// it to 409). The principal must be an active iam.users row — a
+// service-account id never resolves there, and a disabled user is refused
+// ErrInvalidPrincipal. Audited.
+func (s *Store) UpsertIdentityMapping(ctx context.Context, clusterName, k8sPrincipal, principalID, createdBy string, audit *AuditEntry) (IdentityMapping, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return IdentityMapping{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize same-principal upserts so the global conflict check cannot
+	// race a concurrent mapping of this principal to another user.
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, k8sPrincipal); err != nil {
+		return IdentityMapping{}, err
+	}
+
+	var status string
+	err = tx.QueryRow(ctx,
+		`select status from iam.users where id = $1::uuid`, principalID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return IdentityMapping{}, ErrInvalidPrincipal
+	}
+	if err != nil {
+		return IdentityMapping{}, err
+	}
+	if status != "active" {
+		return IdentityMapping{}, ErrInvalidPrincipal
+	}
+
+	// Any existing row for the principal conflicts unless it already maps
+	// to this user: a different user, or an explicit deny row (NULL
+	// principal_id), would be shadowed ambiguously — Gate resolves the
+	// principal globally, so an allow row beside a deny row is undefined.
+	var conflicting bool
+	err = tx.QueryRow(ctx, `
+		select true from iam.k8s_identity_mappings
+		 where k8s_principal = $1
+		   and (principal_id is null or principal_id <> $2::uuid)
+		 limit 1`, k8sPrincipal, principalID).Scan(&conflicting)
+	if err == nil {
+		return IdentityMapping{}, ErrIdentityMappingConflict
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return IdentityMapping{}, err
+	}
+
+	var m IdentityMapping
+	err = tx.QueryRow(ctx, `
+		insert into iam.k8s_identity_mappings (cluster_name, k8s_principal, principal_id, created_by)
+		values ($1, $2, $3::uuid, $4::uuid)
+		on conflict (cluster_name, k8s_principal) do update
+		  set principal_id = excluded.principal_id
+		returning cluster_name, k8s_principal, principal_id::text, created_at`,
+		clusterName, k8sPrincipal, principalID, createdBy,
+	).Scan(&m.ClusterName, &m.K8sPrincipal, &m.PrincipalID, &m.CreatedAt)
+	if err != nil {
+		return IdentityMapping{}, err
+	}
+
+	audit.Action = "identity_mapping.upsert"
+	audit.ResourceType = "identity_mapping"
+	audit.ResourceID = clusterName + "/" + k8sPrincipal
+	audit.Payload = mustJSON(map[string]any{
+		"cluster": clusterName, "k8sPrincipal": k8sPrincipal, "principalId": principalID,
+	})
+	if err := AppendTx(ctx, tx, audit); err != nil {
+		return IdentityMapping{}, err
+	}
+	return m, tx.Commit(ctx)
+}
+
+// DeleteIdentityMapping removes every row for the URL-decoded principal
+// across all clusters: mappings are global by principal (the Gate lookup
+// ignores cluster_name), so deleting only the named cluster's row would
+// leave the principal mapped elsewhere — a misleading per-cluster claim.
+// The audit payload records the clusters and user ids removed. Absent is
+// (false, nil) → 204 with no audit row. The handler resolves the cluster
+// first, so a missing cluster never reaches this method.
+func (s *Store) DeleteIdentityMapping(ctx context.Context, clusterName, k8sPrincipal string, audit *AuditEntry) (bool, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize with same-principal upserts: without the lock an upsert
+	// could commit after this delete and resurrect the mapping.
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, k8sPrincipal); err != nil {
+		return false, err
+	}
+
+	rows, err := tx.Query(ctx, `
+		delete from iam.k8s_identity_mappings
+		 where k8s_principal = $1
+		returning cluster_name, principal_id::text`, k8sPrincipal)
+	if err != nil {
+		return false, err
+	}
+	clusters := []string{}
+	principalIDs := []string{}
+	seenID := map[string]bool{}
+	for rows.Next() {
+		var cluster string
+		var pid *string
+		if err := rows.Scan(&cluster, &pid); err != nil {
+			rows.Close()
+			return false, err
+		}
+		clusters = append(clusters, cluster)
+		if pid != nil && !seenID[*pid] {
+			seenID[*pid] = true
+			principalIDs = append(principalIDs, *pid)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if len(clusters) == 0 {
+		return false, nil
+	}
+
+	audit.Action = "identity_mapping.delete"
+	audit.ResourceType = "identity_mapping"
+	audit.ResourceID = clusterName + "/" + k8sPrincipal
+	audit.Payload = mustJSON(map[string]any{
+		"cluster": clusterName, "k8sPrincipal": k8sPrincipal,
+		"clusters": clusters, "principalIds": principalIDs,
+	})
+	if err := AppendTx(ctx, tx, audit); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }

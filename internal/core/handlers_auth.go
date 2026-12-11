@@ -36,13 +36,38 @@ func decodeJSON(r *http.Request, v any) error {
 	return nil
 }
 
-// sessionCreated is the §5.3 SessionCreated shape.
+// sessionCreated is the §5.3 SessionCreated shape. Provisioned rides only
+// the bootstrap response; every other session response omits it.
 type sessionCreated struct {
-	AccessToken  string        `json:"accessToken"`
-	RefreshToken string        `json:"refreshToken"`
-	TokenType    string        `json:"tokenType"`
-	ExpiresAt    time.Time     `json:"expiresAt"`
-	Principal    principalJSON `json:"principal"`
+	AccessToken  string                `json:"accessToken"`
+	RefreshToken string                `json:"refreshToken"`
+	TokenType    string                `json:"tokenType"`
+	ExpiresAt    time.Time             `json:"expiresAt"`
+	Principal    principalJSON         `json:"principal"`
+	Provisioned  *bootstrapProvisioned `json:"provisioned,omitempty"`
+}
+
+// bootstrapProvisioned is the first-run provisioning outcome (§7.5). The
+// Console codes to this exact shape: status is "created" on first run and
+// "existing" when adopted idempotently; report mirrors the audit messages.
+// The whole object is omitted when provision=false.
+type bootstrapProvisioned struct {
+	Workspace provisionedResource `json:"workspace"`
+	Project   provisionedResource `json:"project"`
+	Binding   provisionedBinding  `json:"binding"`
+	Report    []string            `json:"report"`
+}
+
+type provisionedResource struct {
+	Name   string `json:"name"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type provisionedBinding struct {
+	Role   string `json:"role"`
+	Scope  string `json:"scope"`
+	Status string `json:"status"`
 }
 type principalJSON struct {
 	Type        string  `json:"type"`
@@ -293,6 +318,9 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		Token       string  `json:"token"`
 		Client      string  `json:"client"`
 		DeviceLabel *string `json:"deviceLabel"`
+		// Provision defaults to true (absent = provision): the first-run
+		// convenience is on unless the caller explicitly opts out.
+		Provision *bool `json:"provision"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Client != "cli" && req.Client != "console" {
 		httpx.WriteProblem(w, r, httpx.Problem{
@@ -323,19 +351,65 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		internal(w, r)
 		return
 	}
-	u, sess, err := s.st.BootstrapSession(r.Context(), auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
+	provision := req.Provision == nil || *req.Provision
+	var (
+		u      store.User
+		sess   store.Session
+		prov   store.BootstrapProvision
+		bootAu *store.AuditEntry
+	)
+	if provision {
+		u, sess, prov, err = s.st.BootstrapSessionProvisioned(r.Context(),
+			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL, httpx.RequestID(r))
+	} else {
+		// Explicit opt-out keeps the pre-provisioning behavior: bootstrap
+		// user + platform admin binding + session only. The response omits
+		// `provisioned` entirely.
+		u, sess, bootAu, err = s.st.BootstrapSession(r.Context(),
+			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL, httpx.RequestID(r))
+	}
 	if errors.Is(err, store.ErrUnknownToken) {
 		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
+		return
+	}
+	if errors.Is(err, store.ErrUserDisabled) {
+		// The token burn rolled back with the refused session; the token
+		// stays usable once the account is re-enabled.
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "user-disabled", Title: "Account is disabled", Status: http.StatusForbidden,
+		})
 		return
 	}
 	if err != nil {
 		internal(w, r)
 		return
 	}
-	s.writeSession(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh)
+	var provisioned *bootstrapProvisioned
+	if provision {
+		// Complete the write-ahead rows the provisioning transaction
+		// committed (workspace.create, project.create, binding.create).
+		for _, a := range prov.Audits {
+			s.completeAudit(r.Context(), a, "success", nil)
+		}
+		provisioned = &bootstrapProvisioned{
+			Workspace: provisionedResource{Name: prov.Workspace.Name, ID: prov.Workspace.ID, Status: prov.Workspace.Status},
+			Project:   provisionedResource{Name: prov.Project.Name, ID: prov.Project.ID, Status: prov.Project.Status},
+			Binding:   provisionedBinding{Role: prov.Binding.Role, Scope: prov.Binding.Scope, Status: prov.Binding.Status},
+			Report:    prov.Report,
+		}
+	} else if bootAu != nil {
+		// The legacy path's platform-admin grant was created in this tx;
+		// settle its write-ahead binding.create row.
+		s.completeAudit(r.Context(), bootAu, "success", nil)
+	}
+	s.writeSessionWith(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh, provisioned)
 }
 
 func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string) {
+	s.writeSessionWith(w, r, status, userID, displayName, email, sess, refresh, nil)
+}
+
+func (s *Server) writeSessionWith(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string, provisioned *bootstrapProvisioned) {
 	access, err := s.signer.Mint(userID, "user", sess.ID, time.Now())
 	if err != nil {
 		internal(w, r)
@@ -349,6 +423,7 @@ func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int
 		TokenType:    "Bearer",
 		ExpiresAt:    sess.ExpiresAt,
 		Principal:    principalJSON{Type: "user", ID: userID, DisplayName: displayName, Email: email},
+		Provisioned:  provisioned,
 	})
 }
 

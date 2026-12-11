@@ -89,10 +89,17 @@ paths:
         `groups` claim, then mints a 30-day session with a 15-minute access
         JWT and a rotating refresh token. Group-derived access is evaluated at
         session creation only (§6.1).
+
+        Honored under `Idempotency-Key` (24 h). The persisted replay body
+        omits `accessToken` and `refreshToken` (plaintext credentials never
+        sit in the idempotency store): a replayed login returns the same
+        status but empty credential fields. A client that lost the live
+        response must re-authenticate without the key.
       operationId: createSession
       security: []
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1834,6 +1841,206 @@ paths:
               schema: { $ref: "#/components/schemas/Cluster" }
         default:
           $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    get:
+      tags: [fleet]
+      summary: Cluster detail
+      description: |
+        Platform-admin only. Registry identity, labels, and last agent
+        sighting for one cluster. Retired clusters remain readable and
+        report `status: retired`; an unknown name is 404.
+      operationId: getCluster
+      x-required-role: PA
+      responses:
+        "200":
+          description: The cluster registry row.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterDetail" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [fleet]
+      summary: Retire a workload cluster
+      description: |
+        Platform-admin only. Sets `revoked_at` and `status: retired`, and
+        revokes every unused bootstrap token for the cluster in the same
+        transaction. Idempotent: an already-retired cluster is also 204
+        (no second audit row). Agents holding burned tokens are not
+        retroactively cut off here — retire the Agent workload separately.
+      operationId: deleteCluster
+      x-required-role: PA
+      responses:
+        "204":
+          description: Cluster retired (or already retired).
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}:rotate-token:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    post:
+      tags: [fleet]
+      summary: Rotate a cluster's bootstrap token
+      description: |
+        Platform-admin only. Revokes the cluster's prior unused bootstrap
+        tokens and stages a fresh single-use `wfp_abt_` token (≤ 30 d
+        validity, SHA-256 at rest). The new token is returned exactly once
+        and must be staged before the Agent re-registers. Missing or
+        retired clusters are 404.
+
+        Idempotent replays omit the one-time token: `bootstrapToken` is
+        empty (`""`) on a replayed 201 — the plaintext token is never
+        persisted in the 24 h idempotency store.
+      operationId: rotateClusterToken
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Replacement token staged; shown once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterBootstrapToken" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}/identity_mappings:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    get:
+      tags: [fleet]
+      summary: List identity mappings
+      description: |
+        Platform-admin only. Lists the Kubernetes-principal → Core-user
+        rows recorded for this cluster, ordered by `k8sPrincipal`
+        (ascending). A missing cluster is 404.
+
+        Mappings are global by k8s principal: Gate resolves them by
+        principal alone and `cluster_name` is provenance, not a lookup
+        scope. The list therefore shows only rows recorded against this
+        cluster, while the same principal may also appear under other
+        clusters for the same user.
+      operationId: listIdentityMappings
+      x-required-role: PA
+      responses:
+        "200":
+          description: The cluster's mappings.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/IdentityMapping" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [fleet]
+      summary: Upsert an identity mapping
+      description: |
+        Platform-admin only. Creates or overwrites the row for
+        (`cluster_name`, `k8s_principal`). `principalId` must name an
+        active human user (`iam.users`); disabled users and service
+        accounts are refused with 422 `invalid-principal`. A missing
+        cluster is 404.
+
+        Mappings are global by k8s principal (Gate ignores
+        `cluster_name`): mapping a principal already bound to a different
+        user on any cluster is 409 `identity-mapping-conflict`; mapping it
+        to the same user on another cluster is idempotent. The named
+        cluster is recorded as provenance only.
+
+        An existing explicit deny row (NULL `principalId`, recorded out of
+        band) also conflicts — an allow row beside it would be ambiguous
+        since Gate resolves the principal globally. Delete the principal's
+        mapping first (DELETE `/v1/clusters/{name}/identity_mappings/{principal}`,
+        which removes every cluster's row) before mapping it.
+      operationId: upsertIdentityMapping
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IdentityMappingCreate" }
+      responses:
+        "201":
+          description: Mapping created or overwritten.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IdentityMapping" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}/identity_mappings/{principal}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+      - name: principal
+        in: path
+        required: true
+        description: |
+          The Kubernetes principal, URL-encoded (e.g.
+          `system%3Aserviceaccount%3Adefault%3Asa`).
+        schema: { type: string, maxLength: 255 }
+    delete:
+      tags: [fleet]
+      summary: Delete an identity mapping
+      description: |
+        Platform-admin only. Removes EVERY row for the given k8s principal
+        across all clusters — mappings are global by principal, so a
+        per-cluster delete would leave the principal mapped elsewhere and
+        Gate would still resolve it. The audit payload records the removed
+        clusters and user ids. Idempotent: an absent mapping is also 204
+        (no audit row). The `{name}` cluster must exist (404 otherwise) and
+        is recorded as the management-view anchor, not a delete scope.
+      operationId: deleteIdentityMapping
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Mapping removed (or already absent).
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
 components:
   securitySchemes:
     bearerAuth:
@@ -1947,6 +2154,52 @@ components:
       properties:
         token: { type: string, description: Single-use 24 h bootstrap token. }
         client: { type: string, enum: [cli, console] }
+        provision:
+          type: boolean
+          default: true
+          description: |
+            First-run provisioning (default true). When true, the same
+            transaction that burns the token also upserts the bootstrap
+            user, grants the platform-scope admin binding, creates or
+            adopts workspace `default` and project `default`, and grants
+            the bootstrap user workspace-scope `admin` on `default`.
+            When false, only the bootstrap user, platform admin binding,
+            and session are created. Any provisioning failure rolls the
+            token burn back — the token stays usable.
+    BootstrapProvisioned:
+      type: object
+      required: [workspace, project, binding, report]
+      properties:
+        workspace: { $ref: "#/components/schemas/ProvisionedResource" }
+        project: { $ref: "#/components/schemas/ProvisionedResource" }
+        binding: { $ref: "#/components/schemas/ProvisionedBinding" }
+        report:
+          type: array
+          items: { type: string }
+          description: |
+            Human-readable outcome lines mirroring the audit messages, e.g.
+            `workspace default created`, `project default created`,
+            `workspace admin binding created`.
+    ProvisionedResource:
+      type: object
+      required: [name, id, status]
+      properties:
+        name: { type: string, example: default }
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [created, existing]
+          description: created on first run; existing when adopted idempotently.
+    ProvisionedBinding:
+      type: object
+      required: [role, scope, status]
+      properties:
+        role: { type: string, const: admin }
+        scope: { type: string, const: workspace }
+        status:
+          type: string
+          enum: [created, existing]
+          description: created on first run; existing when the grant was already present.
     SessionCreated:
       type: object
       required: [accessToken, refreshToken, tokenType, expiresAt, principal]
@@ -1956,6 +2209,13 @@ components:
         tokenType: { type: string, const: Bearer }
         expiresAt: { type: string, format: date-time }
         principal: { $ref: "#/components/schemas/Principal" }
+        provisioned:
+          allOf:
+            - $ref: "#/components/schemas/BootstrapProvisioned"
+          description: |
+            Present only on the bootstrap-session response with
+            provision=true; omitted entirely when provision=false. Purely
+            additive — all other response fields are unchanged.
     Principal:
       type: object
       required: [type, id]
@@ -2871,7 +3131,15 @@ components:
       type: object
       required: [name]
       properties:
-        name: { type: string, maxLength: 255, description: Cluster name (citext-unique); the Agent's cluster.name default. }
+        name:
+          type: string
+          maxLength: 255
+          description: |
+            Cluster name (citext-unique); the Agent's cluster.name default.
+            ':', '/', '%', '?', '#' and control characters are rejected:
+            ':' would collide with the `/v1/clusters/{name}:rotate-token`
+            action suffix, and the URL delimiters would make the name
+            unroutable ('foo/bar' cannot address one path segment).
         labels:
           type: object
           additionalProperties: true
@@ -2884,7 +3152,12 @@ components:
         name: { type: string }
         status: { type: string, enum: [registered, connected, unreachable, retired] }
         labels: { type: object, additionalProperties: true }
-        bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only on registration. }
+        bootstrapToken:
+          type: string
+          description: |
+            One-time wfp_abt_ token; returned only on registration.
+            Idempotent replays return an empty string — the plaintext
+            token is never persisted in the replay store.
         createdAt: { type: string, format: date-time }
     ClusterSummary:
       type: object
@@ -2894,3 +3167,37 @@ components:
         name: { type: string }
         status: { type: string, enum: [registered, connected, unreachable, retired] }
         lastSeen: { type: [string, "null"], format: date-time, description: Last agent sighting; null until first contact. }
+    ClusterDetail:
+      type: object
+      required: [id, name, status, labels, lastSeen, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string, enum: [registered, connected, unreachable, retired] }
+        labels: { type: object, additionalProperties: true }
+        lastSeen: { type: [string, "null"], format: date-time, description: Last agent sighting; null until first contact. }
+        createdAt: { type: string, format: date-time }
+    ClusterBootstrapToken:
+      type: object
+      required: [bootstrapToken, expiresAt]
+      properties:
+        bootstrapToken:
+          type: string
+          description: |
+            One-time wfp_abt_ token; returned only once, on rotation.
+            Idempotent replays return an empty string — the plaintext
+            token is never persisted in the replay store.
+        expiresAt: { type: string, format: date-time }
+    IdentityMapping:
+      type: object
+      required: [k8sPrincipal, principalId, createdAt]
+      properties:
+        k8sPrincipal: { type: string, description: Kubernetes principal (e.g. a user or service-account name). }
+        principalId: { type: [string, "null"], format: uuid, description: Mapped Core user id. }
+        createdAt: { type: string, format: date-time }
+    IdentityMappingCreate:
+      type: object
+      required: [k8sPrincipal, principalId]
+      properties:
+        k8sPrincipal: { type: string, maxLength: 255 }
+        principalId: { type: string, format: uuid, description: Must be an active iam.users row (not a service account). }

@@ -80,7 +80,9 @@ type Config struct {
 }
 
 func defaultCachePrefixes() []string {
-	return []string{"/v1/auth/", "/v1/audit", "/v1/whoami"}
+	// /v1/clusters carries one-time bootstrap tokens and registry state —
+	// never cache it.
+	return []string{"/v1/auth/", "/v1/audit", "/v1/whoami", "/v1/clusters"}
 }
 
 // Server assembles the C1 surface.

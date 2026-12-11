@@ -218,8 +218,13 @@ func (s *Server) completeAudit(ctx context.Context, audit *store.AuditEntry, out
 }
 
 // completeAuditDetail is completeAudit with a pre-built outcome_detail
-// (completion columns are excluded from the chain hash, §4.2).
+// (completion columns are excluded from the chain hash, §4.2). An entry
+// with no assigned id was never appended (e.g. an idempotent no-op), so
+// there is nothing to settle.
 func (s *Server) completeAuditDetail(ctx context.Context, audit *store.AuditEntry, outcome string, detail []byte) {
+	if audit == nil || audit.ID == "" {
+		return
+	}
 	if len(detail) == 0 {
 		detail = []byte("{}")
 	}
