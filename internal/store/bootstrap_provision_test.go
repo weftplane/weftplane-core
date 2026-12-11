@@ -60,8 +60,8 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 	if prov.Project.Name != "default" || prov.Project.ID == "" {
 		t.Errorf("project = %+v, want name default + id", prov.Project)
 	}
-	if prov.Binding.Role != "admin" || prov.Binding.Scope != "workspace" {
-		t.Errorf("binding = %+v, want admin/workspace", prov.Binding)
+	if prov.Binding.Role != "admin" || prov.Binding.Scope != "workspace" || prov.Binding.ID == "" {
+		t.Errorf("binding = %+v, want admin/workspace + id", prov.Binding)
 	}
 	if len(prov.Report) != 3 {
 		t.Errorf("report = %v, want 3 outcome lines", prov.Report)

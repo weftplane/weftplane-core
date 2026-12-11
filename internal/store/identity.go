@@ -525,8 +525,11 @@ type ProvisionedResource struct {
 	Status string `json:"status"`
 }
 
-// ProvisionedBinding is the workspace-scope admin grant outcome.
+// ProvisionedBinding is the workspace-scope admin grant outcome. ID is the
+// binding row id used by the write-ahead audit; the Console contract does
+// not carry it on the wire.
 type ProvisionedBinding struct {
+	ID     string `json:"-"`
 	Role   string `json:"role"`
 	Scope  string `json:"scope"`
 	Status string `json:"status"`
@@ -637,7 +640,7 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Binding = ProvisionedBinding{Role: "admin", Scope: "workspace", Status: bindStatus}
+	prov.Binding = ProvisionedBinding{ID: bindingID, Role: "admin", Scope: "workspace", Status: bindStatus}
 	prov.Report = append(prov.Report, "workspace admin binding "+bindStatus)
 	if bindStatus == "created" {
 		a := &AuditEntry{
