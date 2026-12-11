@@ -137,6 +137,10 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 	audit := &store.AuditEntry{ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r)}
 	c, err := s.st.RegisterClusterWithBootstrapToken(r.Context(), req.Name, labels, hash, agentBootstrapTokenPrefix, p.ID, agentBootstrapTokenTTL, audit)
 	if err != nil {
+		// AppendTx assigned audit.ID inside the transaction that just
+		// rolled back, so there is no row to settle: clear it and let
+		// completeAudit no-op instead of issuing a 0-row update.
+		audit.ID = ""
 		s.completeAudit(r.Context(), audit, "failure", err)
 		if isUniqueViolation(err) {
 			httpx.WriteProblem(w, r, httpx.Problem{
@@ -351,7 +355,7 @@ func (s *Server) handleIdentityMappingUpsert(w http.ResponseWriter, r *http.Requ
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type:   "identity-mapping-conflict",
 			Title:  "Kubernetes principal already mapped",
-			Detail: "Identity mappings are global by k8s principal: this principal is already mapped to a different user on another cluster. Delete that mapping first.",
+			Detail: "Identity mappings are global by k8s principal (Gate ignores the cluster): this principal is already mapped to a different user — on this cluster or another — or carries an explicit deny row. Delete the principal's mapping first.",
 			Status: http.StatusConflict,
 		})
 		return

@@ -498,6 +498,15 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 		return User{}, Session{}, nil, ErrUserDisabled
 	}
 
+	// Lock-order invariant: every RBAC write path takes the rbac_version
+	// row lock (BumpRBACVersionTx) before the audit-chain advisory lock
+	// (AppendTx). Reversing the order here would deadlock (40P01) against
+	// concurrent binding/user mutations that bump→append. The bump is
+	// unconditional and harmless when no binding is created.
+	if err := BumpRBACVersionTx(ctx, tx); err != nil {
+		return User{}, Session{}, nil, err
+	}
+
 	// Idempotent grant: exactly one platform-admin binding per bootstrap
 	// user. A created grant gets its own write-ahead audit row; the
 	// NOT-EXISTS guard yields no RETURNING row when it already exists.
@@ -530,9 +539,6 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 	case errors.Is(err, pgx.ErrNoRows):
 		// Binding already present: nothing created, nothing audited.
 	default:
-		return User{}, Session{}, nil, err
-	}
-	if err := BumpRBACVersionTx(ctx, tx); err != nil {
 		return User{}, Session{}, nil, err
 	}
 
@@ -620,6 +626,14 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	// here rolls the token burn back with the rest of the transaction.
 	if u.Status != "active" {
 		return User{}, Session{}, prov, ErrUserDisabled
+	}
+
+	// Lock-order invariant (same as BootstrapSession): bump rbac_version
+	// before the first AppendTx — every RBAC write path locks bump→append,
+	// and append→bump would ABBA-deadlock (40P01) with concurrent binding
+	// or user mutations. Unconditional, harmless when nothing is created.
+	if err := BumpRBACVersionTx(ctx, tx); err != nil {
+		return User{}, Session{}, prov, err
 	}
 
 	// Idempotent platform grant (§7.5.3): exactly one platform-admin binding
@@ -717,10 +731,6 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 			return User{}, Session{}, prov, err
 		}
 		prov.Audits = append(prov.Audits, a)
-	}
-
-	if err := BumpRBACVersionTx(ctx, tx); err != nil {
-		return User{}, Session{}, prov, err
 	}
 
 	var sess Session
