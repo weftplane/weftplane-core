@@ -65,9 +65,10 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if replay != nil {
-			// A 204 replay carries no body (the stored "null" is a
-			// settlement marker, not response content).
-			if replay.Status == http.StatusNoContent {
+			// A status-only replay: 204 carries no body by definition, and
+			// the stored "null" is a settlement marker, not response
+			// content — replaying it verbatim would send a stray `null`.
+			if replay.Status == http.StatusNoContent || string(bytes.TrimSpace(replay.Body)) == "null" {
 				w.WriteHeader(replay.Status)
 				return
 			}
@@ -89,26 +90,39 @@ func (s *Server) idempotent(next http.HandlerFunc) http.HandlerFunc {
 			// byte-faithful, and jsonb holds exactly that. One-time tokens
 			// are blanked first: the replay row lives 24 h in plaintext.
 			_ = s.idem.CompleteIdempotent(r.Context(), keyHash[:], status, scrubOneTimeSecrets(bw.body))
-		case status >= 200 && status < 300 && len(bw.body) == 0:
-			// Empty-body success (204): settle with JSON null so a retry
-			// replays the status instead of seeing an in-flight claim.
+		case len(bw.body) == 0:
+			// Any empty-body response settles with JSON null, success or
+			// not: leaving the row in-flight would wedge retries at 409.
 			_ = s.idem.CompleteIdempotent(r.Context(), keyHash[:], status, []byte("null"))
 		}
 	}
 }
 
-// scrubOneTimeSecrets blanks top-level one-time token fields before the
-// response body is persisted (§7.1: tokens are SHA-256 at rest). The live
-// response still carries the token; only idempotent replays omit it.
+// scrubbedFields are the top-level credential fields a replay body must
+// omit: one-time tokens (bootstrapToken, token) and the session-create
+// accessToken/refreshToken pair. The live response still carries them; only
+// the persisted replay body (24 h, plaintext jsonb) is blanked (§7.1).
+var scrubbedFields = []string{"bootstrapToken", "accessToken", "refreshToken", "token"}
+
+// scrubOneTimeSecrets blanks those fields before the response body is
+// persisted (§7.1: tokens are SHA-256 at rest). A replayed login therefore
+// returns the same status but no credentials — the client must
+// re-authenticate without the key.
 func scrubOneTimeSecrets(body []byte) []byte {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
 		return body
 	}
-	if _, ok := obj["bootstrapToken"]; !ok {
+	found := false
+	for _, f := range scrubbedFields {
+		if _, ok := obj[f]; ok {
+			obj[f] = json.RawMessage(`""`)
+			found = true
+		}
+	}
+	if !found {
 		return body
 	}
-	obj["bootstrapToken"] = json.RawMessage(`""`)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return body

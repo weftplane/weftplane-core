@@ -458,11 +458,15 @@ const bootstrapSubject = "bootstrap-admin"
 // (single-use guarantee), provision the platform-admin user, grant the
 // platform-scope admin binding (§7.5.3 — the session "holds a
 // platform-admin binding but no other powers"), and open the session. Any
-// failure rolls the burn back, so a crashed first run can retry.
-func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client string, device *string, refreshHash []byte, refreshTTL time.Duration) (User, Session, error) {
+// failure rolls the burn back, so a crashed first run can retry. A disabled
+// bootstrap account is refused before a session opens (ErrUserDisabled), as
+// on the provisioning path. The returned audit is the write-ahead
+// binding.create row a newly created platform grant appended (nil when the
+// grant already existed); the handler settles it after commit.
+func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client string, device *string, refreshHash []byte, refreshTTL time.Duration, requestID string) (User, Session, *AuditEntry, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return User{}, Session{}, err
+		return User{}, Session{}, nil, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -471,10 +475,10 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 		 where token_hash = $1 and used_at is null and expires_at > now()`,
 		tokenHash)
 	if err != nil {
-		return User{}, Session{}, err
+		return User{}, Session{}, nil, err
 	}
 	if tag.RowsAffected() == 0 {
-		return User{}, Session{}, ErrUnknownToken
+		return User{}, Session{}, nil, ErrUnknownToken
 	}
 
 	var u User
@@ -486,22 +490,50 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 		UUIDv7(), bootstrapIssuer, bootstrapSubject,
 	).Scan(&u.ID, &u.Issuer, &u.Subject, &u.Email, &u.DisplayName, &u.Status)
 	if err != nil {
-		return User{}, Session{}, err
+		return User{}, Session{}, nil, err
+	}
+	// A disabled bootstrap account must not receive a session; returning
+	// here rolls the token burn back with the rest of the transaction.
+	if u.Status != "active" {
+		return User{}, Session{}, nil, ErrUserDisabled
 	}
 
-	// Idempotent grant: exactly one platform-admin binding per bootstrap user.
-	if _, err := tx.Exec(ctx, `
+	// Idempotent grant: exactly one platform-admin binding per bootstrap
+	// user. A created grant gets its own write-ahead audit row; the
+	// NOT-EXISTS guard yields no RETURNING row when it already exists.
+	var platformBindingID string
+	err = tx.QueryRow(ctx, `
 		insert into iam.role_bindings (id, scope, role_name, subject_type, subject_id, created_by)
 		select $1::uuid, 'platform', 'admin', 'user', $2::uuid, $2::uuid
 		 where not exists (
 		   select 1 from iam.role_bindings
 		    where scope = 'platform' and subject_type = 'user'
-		      and subject_id = $2::uuid and role_name = 'admin')`,
-		UUIDv7(), u.ID); err != nil {
-		return User{}, Session{}, err
+		      and subject_id = $2::uuid and role_name = 'admin')
+		returning id::text`,
+		UUIDv7(), u.ID).Scan(&platformBindingID)
+	var audit *AuditEntry
+	switch {
+	case err == nil:
+		audit = &AuditEntry{
+			ActorType: "user", ActorID: u.ID, RequestID: requestID,
+			Action: "binding.create", ResourceType: "role_binding",
+			ResourceID: platformBindingID,
+			Payload: mustJSON(map[string]any{
+				"scope":   "platform",
+				"role":    map[string]any{"name": "admin"},
+				"subject": map[string]any{"type": "user", "id": u.ID},
+			}),
+		}
+		if err := AppendTx(ctx, tx, audit); err != nil {
+			return User{}, Session{}, nil, err
+		}
+	case errors.Is(err, pgx.ErrNoRows):
+		// Binding already present: nothing created, nothing audited.
+	default:
+		return User{}, Session{}, nil, err
 	}
 	if err := BumpRBACVersionTx(ctx, tx); err != nil {
-		return User{}, Session{}, err
+		return User{}, Session{}, nil, err
 	}
 
 	var sess Session
@@ -512,9 +544,9 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 		UUIDv7(), u.ID, client, device, UUIDv7(), refreshHash, refreshTTL.Seconds(),
 	).Scan(&sess.ID, &sess.UserID, &sess.FamilyID, &sess.Client, &sess.Device, &sess.ExpiresAt)
 	if err != nil {
-		return User{}, Session{}, err
+		return User{}, Session{}, nil, err
 	}
-	return u, sess, tx.Commit(ctx)
+	return u, sess, audit, tx.Commit(ctx)
 }
 
 // ProvisionedResource is one resource a bootstrap run created or adopted:

@@ -76,8 +76,9 @@ func (s *Store) RegisterCluster(ctx context.Context, name string, labels json.Ra
 // one-time bootstrap token in a single transaction (POST /v1/clusters,
 // F-fleet-1). The raw token never returns from the store; only the hash
 // is persisted (§7.1). Atomic because a row-without-token register would
-// 409 every retry with no delete route to recover through.
-func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration) (Cluster, error) {
+// 409 every retry with no delete route to recover through. A write-ahead
+// cluster.create audit row rides in the same tx.
+func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration, audit *AuditEntry) (Cluster, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return Cluster{}, err
@@ -101,6 +102,13 @@ func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name stri
 		insert into iam.agent_bootstrap_tokens (id, cluster_id, token_hash, token_prefix, issued_by, expires_at)
 		values ($1::uuid, $2::uuid, $3, $4, $5::uuid, now() + make_interval(secs => $6))`,
 		UUIDv7(), c.ID, tokenHash, tokenPrefix, issuedBy, tokenTTL.Seconds()); err != nil {
+		return Cluster{}, err
+	}
+	audit.Action = "cluster.create"
+	audit.ResourceType = "cluster"
+	audit.ResourceID = c.ID
+	audit.Payload = mustJSON(map[string]any{"name": name})
+	if err := AppendTx(ctx, tx, audit); err != nil {
 		return Cluster{}, err
 	}
 	return c, tx.Commit(ctx)
@@ -812,10 +820,15 @@ func (s *Store) UpsertIdentityMapping(ctx context.Context, clusterName, k8sPrinc
 		return IdentityMapping{}, ErrInvalidPrincipal
 	}
 
-	var conflicting string
+	// Any existing row for the principal conflicts unless it already maps
+	// to this user: a different user, or an explicit deny row (NULL
+	// principal_id), would be shadowed ambiguously — Gate resolves the
+	// principal globally, so an allow row beside a deny row is undefined.
+	var conflicting bool
 	err = tx.QueryRow(ctx, `
-		select principal_id::text from iam.k8s_identity_mappings
-		 where k8s_principal = $1 and principal_id is not null and principal_id <> $2::uuid
+		select true from iam.k8s_identity_mappings
+		 where k8s_principal = $1
+		   and (principal_id is null or principal_id <> $2::uuid)
 		 limit 1`, k8sPrincipal, principalID).Scan(&conflicting)
 	if err == nil {
 		return IdentityMapping{}, ErrIdentityMappingConflict
@@ -862,6 +875,12 @@ func (s *Store) DeleteIdentityMapping(ctx context.Context, clusterName, k8sPrinc
 		return false, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Serialize with same-principal upserts: without the lock an upsert
+	// could commit after this delete and resurrect the mapping.
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, k8sPrincipal); err != nil {
+		return false, err
+	}
 
 	rows, err := tx.Query(ctx, `
 		delete from iam.k8s_identity_mappings

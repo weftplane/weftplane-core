@@ -353,9 +353,10 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 	}
 	provision := req.Provision == nil || *req.Provision
 	var (
-		u    store.User
-		sess store.Session
-		prov store.BootstrapProvision
+		u      store.User
+		sess   store.Session
+		prov   store.BootstrapProvision
+		bootAu *store.AuditEntry
 	)
 	if provision {
 		u, sess, prov, err = s.st.BootstrapSessionProvisioned(r.Context(),
@@ -364,8 +365,8 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		// Explicit opt-out keeps the pre-provisioning behavior: bootstrap
 		// user + platform admin binding + session only. The response omits
 		// `provisioned` entirely.
-		u, sess, err = s.st.BootstrapSession(r.Context(),
-			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
+		u, sess, bootAu, err = s.st.BootstrapSession(r.Context(),
+			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL, httpx.RequestID(r))
 	}
 	if errors.Is(err, store.ErrUnknownToken) {
 		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
@@ -396,6 +397,10 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 			Binding:   provisionedBinding{Role: prov.Binding.Role, Scope: prov.Binding.Scope, Status: prov.Binding.Status},
 			Report:    prov.Report,
 		}
+	} else if bootAu != nil {
+		// The legacy path's platform-admin grant was created in this tx;
+		// settle its write-ahead binding.create row.
+		s.completeAudit(r.Context(), bootAu, "success", nil)
 	}
 	s.writeSessionWith(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh, provisioned)
 }

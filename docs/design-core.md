@@ -446,7 +446,7 @@ Growth bound: `events.agent_desired_state` grows unbounded otherwise — a GC jo
 
 - Pagination: opaque cursor `?cursor=…&limit=…` (default 50, max 500). Cursor = base64url JSON `{"k":"<last sort key>","i":"<last id>","d":"next"}`. Every list response: `{"items":[…], "nextCursor":"…", "totalEstimate": 1234}`.
 - Field selection `?fields=`; sorting `?sort=-createdAt` on documented fields.
-- `Idempotency-Key`: honored on all unsafe methods; retried writes replay the original result for 24 h (§4.1 `iam.idempotency_keys`); key scoped to (principal, method, path).
+- `Idempotency-Key`: honored on all unsafe methods; retried writes replay the original result for 24 h (§4.1 `iam.idempotency_keys`); key scoped to (principal, method, path). A replayed response body never carries one-time credentials (`bootstrapToken`, `accessToken`, `refreshToken`, `token`): those fields are blanked before the replay row is persisted, so a client that lost the live response (e.g. a login replay) must re-authenticate without the key.
 - Every response carries `X-Request-Id` (echoed or generated); W3C `traceparent` propagated to Registry/Gate calls.
 - Authn: `Authorization: Bearer` — Core-signed access JWT (15 min, `aud=weftplane-core`), or `wfp_…` api token, or bootstrap token (bootstrap endpoints only). No cookies for API auth → CSRF N/A.
 
@@ -490,7 +490,7 @@ Auth/scope column shows minimum role required; all roles are evaluated per §6.2
 | `/v1/workspaces/{workspace}/events` · `/v1/events` | GET | V · PA | Events feed (cursor, `type`/`since` filters) |
 | `/v1/clusters` · `/v1/clusters/{name}` | GET · POST · GET · DELETE | PA | POST returns one-time bootstrap token (§6.6); DELETE/retire immediately revokes the cluster's tokens and cert via the revocation list (§6.6, §7.1) |
 | `/v1/clusters/{name}:rotate-token` | POST | PA | Replacement one-time token; idempotent replays omit the plaintext |
-| `/v1/clusters/{name}/identity_mappings` · `…/{principal}` | GET · POST · DELETE | PA | Mappings keyed globally by k8s principal (Gate ignores `cluster_name`); POST refuses a principal mapped to a different user (409), DELETE removes every cluster's rows |
+| `/v1/clusters/{name}/identity_mappings` · `…/{principal}` | GET · POST · DELETE | PA | Mappings keyed globally by k8s principal (Gate ignores `cluster_name`); POST refuses a principal mapped to a different user **or carrying an explicit deny row** (409 — delete first), DELETE removes every cluster's rows |
 | `/.well-known/jwks.json` | GET | public | Core token-signing keys |
 | `/healthz` · `/readyz` · `/metrics` (8081) | GET | ops | liveness / readiness (DB + informer sync) / Prometheus |
 
@@ -801,6 +801,8 @@ Least-privilege defaults are baked in throughout (§5.4, §7.4, §7.5).
 | Agent bootstrap token | Core | one-time, ≤ 30 d validity | `:rotate-token` issues a replacement one-time token (invalidating the previous) — for initial and emergency re-bootstrap only; the 30-day renewal cadence is the client cert's, renewed over the control stream |
 
 Session revocation: `DELETE /v1/auth/sessions/{id}` (or user disable) sets `revoked_at`; access-JWT rejection uses a sid-denylist cache (10 s staleness bound) checked at authn; refresh is always DB-checked.
+
+Idempotent replay bodies (§5.1, 24 h) are persisted with `accessToken`, `refreshToken`, `bootstrapToken`, and `token` blanked: plaintext credentials are SHA-256 at rest and never sit in `iam.idempotency_keys`.
 
 Concurrent refreshes on one family must not present as theft: a **one-time reuse-grace window of ≤ 30 s per family** (plus per-family refresh serialization) applies before the family-kill fires, so the loser of two racing refreshes (CLI retry, shared device) is not treated as reuse.
 

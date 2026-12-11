@@ -44,15 +44,21 @@ const (
 	agentBootstrapTokenTTL    = 30 * 24 * time.Hour
 )
 
-// validClusterName rejects ':' (which would collide with the
-// /v1/clusters/{name}:rotate-token action suffix) and control characters
-// (unsafe in URLs, logs, and the registry's citext key).
+// validClusterName rejects delimiters that would make a name unroutable or
+// ambiguous: ':' collides with the :rotate-token action suffix, and '/',
+// '%', '?', '#' collide with URL path/query delimiters ('foo/bar' would be
+// accepted yet never reach this handler as one name segment). Control
+// characters are unsafe in URLs, logs, and the registry's citext key.
 func validClusterName(name string) bool {
 	if strings.TrimSpace(name) == "" || len(name) > 255 {
 		return false
 	}
 	for _, r := range name {
-		if r == ':' || r < 0x20 || r == 0x7f {
+		switch r {
+		case ':', '/', '%', '?', '#':
+			return false
+		}
+		if r < 0x20 || r == 0x7f {
 			return false
 		}
 	}
@@ -106,7 +112,7 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSON(r, &req); err != nil || !validClusterName(req.Name) {
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type: "validation-failed", Title: "Invalid cluster", Status: http.StatusBadRequest,
-			Detail: "Cluster names must be non-empty, at most 255 bytes, and free of ':' and control characters (':' would collide with the :rotate-token action suffix).",
+			Detail: "Cluster names must be non-empty, at most 255 bytes, and free of ':', '/', '%', '?', '#' and control characters ('/' and ':' would collide with URL path and action-suffix delimiters).",
 		})
 		return
 	}
@@ -129,7 +135,7 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	audit := &store.AuditEntry{ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r)}
-	c, err := s.st.RegisterClusterWithBootstrapToken(r.Context(), req.Name, labels, hash, agentBootstrapTokenPrefix, p.ID, agentBootstrapTokenTTL)
+	c, err := s.st.RegisterClusterWithBootstrapToken(r.Context(), req.Name, labels, hash, agentBootstrapTokenPrefix, p.ID, agentBootstrapTokenTTL, audit)
 	if err != nil {
 		s.completeAudit(r.Context(), audit, "failure", err)
 		if isUniqueViolation(err) {

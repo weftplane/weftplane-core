@@ -89,10 +89,17 @@ paths:
         `groups` claim, then mints a 30-day session with a 15-minute access
         JWT and a rotating refresh token. Group-derived access is evaluated at
         session creation only (§6.1).
+
+        Honored under `Idempotency-Key` (24 h). The persisted replay body
+        omits `accessToken` and `refreshToken` (plaintext credentials never
+        sit in the idempotency store): a replayed login returns the same
+        status but empty credential fields. A client that lost the live
+        response must re-authenticate without the key.
       operationId: createSession
       security: []
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -1967,6 +1974,12 @@ paths:
         user on any cluster is 409 `identity-mapping-conflict`; mapping it
         to the same user on another cluster is idempotent. The named
         cluster is recorded as provenance only.
+
+        An existing explicit deny row (NULL `principalId`, recorded out of
+        band) also conflicts — an allow row beside it would be ambiguous
+        since Gate resolves the principal globally. Delete the principal's
+        mapping first (DELETE `/v1/clusters/{name}/identity_mappings/{principal}`,
+        which removes every cluster's row) before mapping it.
       operationId: upsertIdentityMapping
       x-required-role: PA
       parameters:
@@ -3123,8 +3136,10 @@ components:
           maxLength: 255
           description: |
             Cluster name (citext-unique); the Agent's cluster.name default.
-            ':' and control characters are rejected: ':' would collide with
-            the `/v1/clusters/{name}:rotate-token` action suffix.
+            ':', '/', '%', '?', '#' and control characters are rejected:
+            ':' would collide with the `/v1/clusters/{name}:rotate-token`
+            action suffix, and the URL delimiters would make the name
+            unroutable ('foo/bar' cannot address one path segment).
         labels:
           type: object
           additionalProperties: true
