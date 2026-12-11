@@ -517,17 +517,31 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 	return u, sess, tx.Commit(ctx)
 }
 
-// BootstrapProvision is the provisioning outcome of one bootstrap run:
-// workspace/project are "created" or "adopted"; binding is "created" or
-// "exists"; all three are "skipped" when provision=false. Audits carries
-// the write-ahead rows the handler completes after the transaction
-// commits (nil on a skipped run).
+// ProvisionedResource is one resource a bootstrap run created or adopted:
+// status is "created" on first run and "existing" when adopted idempotently.
+type ProvisionedResource struct {
+	Name   string `json:"name"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+// ProvisionedBinding is the workspace-scope admin grant outcome.
+type ProvisionedBinding struct {
+	Role   string `json:"role"`
+	Scope  string `json:"scope"`
+	Status string `json:"status"`
+}
+
+// BootstrapProvision is the provisioning outcome of one bootstrap run.
+// The handler renders it as the `provisioned` response object; Audits
+// carries the write-ahead rows the handler completes after the transaction
+// commits (nil when nothing was created).
 type BootstrapProvision struct {
-	Workspace string        `json:"workspace"`
-	Project   string        `json:"project"`
-	Binding   string        `json:"binding"`
-	Report    []string      `json:"report"`
-	Audits    []*AuditEntry `json:"-"`
+	Workspace ProvisionedResource `json:"workspace"`
+	Project   ProvisionedResource `json:"project"`
+	Binding   ProvisionedBinding  `json:"binding"`
+	Report    []string            `json:"report"`
+	Audits    []*AuditEntry       `json:"-"`
 }
 
 // BootstrapSessionProvisioned is §7.5 with first-run provisioning in one
@@ -555,7 +569,6 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if tag.RowsAffected() == 0 {
 		return User{}, Session{}, prov, ErrUnknownToken
 	}
-	prov.Report = append(prov.Report, "bootstrap token burned")
 
 	var u User
 	err = tx.QueryRow(ctx, `
@@ -581,13 +594,12 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 		UUIDv7(), u.ID); err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Report = append(prov.Report, "platform admin binding ensured")
 
 	wsID, wsStatus, err := provisionWorkspaceTx(ctx, tx)
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Workspace = wsStatus
+	prov.Workspace = ProvisionedResource{Name: "default", ID: wsID, Status: wsStatus}
 	prov.Report = append(prov.Report, "workspace default "+wsStatus)
 	if wsStatus == "created" {
 		a := &AuditEntry{
@@ -606,7 +618,7 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Project = projStatus
+	prov.Project = ProvisionedResource{Name: "default", ID: projID, Status: projStatus}
 	prov.Report = append(prov.Report, "project default "+projStatus)
 	if projStatus == "created" {
 		a := &AuditEntry{
@@ -625,9 +637,9 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Binding = bindStatus
+	prov.Binding = ProvisionedBinding{Role: "admin", Scope: "workspace", Status: bindStatus}
+	prov.Report = append(prov.Report, "workspace admin binding "+bindStatus)
 	if bindStatus == "created" {
-		prov.Report = append(prov.Report, "workspace admin binding created")
 		a := &AuditEntry{
 			ActorType: "user", ActorID: u.ID, RequestID: requestID,
 			WorkspaceID: wsID, Action: "binding.create",
@@ -642,8 +654,6 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 			return User{}, Session{}, prov, err
 		}
 		prov.Audits = append(prov.Audits, a)
-	} else {
-		prov.Report = append(prov.Report, "workspace admin binding already present")
 	}
 
 	if err := BumpRBACVersionTx(ctx, tx); err != nil {
@@ -660,7 +670,6 @@ func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byt
 	if err != nil {
 		return User{}, Session{}, prov, err
 	}
-	prov.Report = append(prov.Report, "session opened")
 	return u, sess, prov, tx.Commit(ctx)
 }
 
@@ -691,7 +700,7 @@ func provisionWorkspaceTx(ctx context.Context, tx pgx.Tx) (id, status string, er
 	if created {
 		return id, "created", nil
 	}
-	return id, "adopted", nil
+	return id, "existing", nil
 }
 
 // provisionProjectTx adopts-or-creates project "default" in the workspace.
@@ -729,7 +738,7 @@ func provisionProjectTx(ctx context.Context, tx pgx.Tx, workspaceID string) (id,
 	if created {
 		return id, namespace, "created", nil
 	}
-	return id, namespace, "adopted", nil
+	return id, namespace, "existing", nil
 }
 
 // provisionWorkspaceAdminBindingTx grants workspace-scope admin to the
@@ -760,7 +769,7 @@ func provisionWorkspaceAdminBindingTx(ctx context.Context, tx pgx.Tx, workspaceI
 		workspaceID, userID).Scan(&id); err != nil {
 		return "", "", err
 	}
-	return id, "exists", nil
+	return id, "existing", nil
 }
 
 // SyncGroups syncs the user's OIDC claim groups (§6.1 step 2): upserts

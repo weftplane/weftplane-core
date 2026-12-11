@@ -51,11 +51,20 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 	if sess.UserID != u.ID {
 		t.Errorf("session user = %s, want %s", sess.UserID, u.ID)
 	}
-	if prov.Workspace != "created" || prov.Project != "created" || prov.Binding != "created" {
+	if prov.Workspace.Status != "created" || prov.Project.Status != "created" || prov.Binding.Status != "created" {
 		t.Errorf("statuses = %+v, want created/created/created", prov)
 	}
-	if len(prov.Report) == 0 {
-		t.Errorf("empty report")
+	if prov.Workspace.Name != "default" || prov.Workspace.ID == "" {
+		t.Errorf("workspace = %+v, want name default + id", prov.Workspace)
+	}
+	if prov.Project.Name != "default" || prov.Project.ID == "" {
+		t.Errorf("project = %+v, want name default + id", prov.Project)
+	}
+	if prov.Binding.Role != "admin" || prov.Binding.Scope != "workspace" {
+		t.Errorf("binding = %+v, want admin/workspace", prov.Binding)
+	}
+	if len(prov.Report) != 3 {
+		t.Errorf("report = %v, want 3 outcome lines", prov.Report)
 	}
 	if len(prov.Audits) != 3 {
 		t.Fatalf("audits = %d, want 3 (workspace.create, project.create, binding.create)", len(prov.Audits))
@@ -74,6 +83,9 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 	}
 	if wsName != "default" {
 		t.Errorf("workspace name = %q", wsName)
+	}
+	if prov.Workspace.ID != wsID {
+		t.Errorf("workspace id = %q, want %q", prov.Workspace.ID, wsID)
 	}
 	var projNamespace string
 	if err := st.Pool.QueryRow(ctx,
@@ -119,8 +131,8 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 	if err != nil {
 		t.Fatalf("adopting bootstrap: %v", err)
 	}
-	if prov2.Workspace != "adopted" || prov2.Project != "adopted" || prov2.Binding != "exists" {
-		t.Errorf("rerun statuses = %+v, want adopted/adopted/exists", prov2)
+	if prov2.Workspace.Status != "existing" || prov2.Project.Status != "existing" || prov2.Binding.Status != "existing" {
+		t.Errorf("rerun statuses = %+v, want existing/existing/existing", prov2)
 	}
 	if len(prov2.Audits) != 0 {
 		t.Errorf("rerun audits = %d, want 0", len(prov2.Audits))
@@ -198,7 +210,7 @@ func TestPGBootstrapSessionProvisionedRollback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retry after rollback: %v", err)
 	}
-	if prov.Workspace != "created" || prov.Project != "created" || prov.Binding != "created" {
+	if prov.Workspace.Status != "created" || prov.Project.Status != "created" || prov.Binding.Status != "created" {
 		t.Errorf("retry statuses = %+v, want created/created/created", prov)
 	}
 }

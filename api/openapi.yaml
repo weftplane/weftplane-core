@@ -2137,13 +2137,36 @@ components:
       type: object
       required: [workspace, project, binding, report]
       properties:
-        workspace: { type: string, enum: [created, adopted, skipped] }
-        project: { type: string, enum: [created, adopted, skipped] }
-        binding: { type: string, enum: [created, exists, skipped] }
+        workspace: { $ref: "#/components/schemas/ProvisionedResource" }
+        project: { $ref: "#/components/schemas/ProvisionedResource" }
+        binding: { $ref: "#/components/schemas/ProvisionedBinding" }
         report:
           type: array
           items: { type: string }
-          description: Human-readable summary lines for the CLI to print.
+          description: |
+            Human-readable outcome lines mirroring the audit messages, e.g.
+            `workspace default created`, `project default created`,
+            `workspace admin binding created`.
+    ProvisionedResource:
+      type: object
+      required: [name, id, status]
+      properties:
+        name: { type: string, example: default }
+        id: { type: string, format: uuid }
+        status:
+          type: string
+          enum: [created, existing]
+          description: created on first run; existing when adopted idempotently.
+    ProvisionedBinding:
+      type: object
+      required: [role, scope, status]
+      properties:
+        role: { type: string, const: admin }
+        scope: { type: string, const: workspace }
+        status:
+          type: string
+          enum: [created, existing]
+          description: created on first run; existing when the grant was already present.
     SessionCreated:
       type: object
       required: [accessToken, refreshToken, tokenType, expiresAt, principal]
@@ -2156,7 +2179,10 @@ components:
         provisioned:
           allOf:
             - $ref: "#/components/schemas/BootstrapProvisioned"
-          description: Present only on the bootstrap-session response.
+          description: |
+            Present only on the bootstrap-session response with
+            provision=true; omitted entirely when provision=false. Purely
+            additive — all other response fields are unchanged.
     Principal:
       type: object
       required: [type, id]

@@ -66,11 +66,20 @@ func TestBootstrapSessionProvisionsDefault(t *testing.T) {
 	if !ok {
 		t.Fatalf("provisioned missing: %s", w.Body.String())
 	}
-	if prov["workspace"] != "created" || prov["project"] != "created" || prov["binding"] != "created" {
-		t.Errorf("provisioned = %v, want created/created/created", prov)
+	ws, _ := prov["workspace"].(map[string]any)
+	if ws["name"] != "default" || ws["status"] != "created" || ws["id"] == "" {
+		t.Errorf("workspace = %v, want {name:default, id:<uuid>, status:created}", prov["workspace"])
 	}
-	if report, ok := prov["report"].([]any); !ok || len(report) == 0 {
-		t.Errorf("report = %v, want a non-empty array", prov["report"])
+	proj, _ := prov["project"].(map[string]any)
+	if proj["name"] != "default" || proj["status"] != "created" || proj["id"] == "" {
+		t.Errorf("project = %v, want {name:default, id:<uuid>, status:created}", prov["project"])
+	}
+	bind, _ := prov["binding"].(map[string]any)
+	if bind["role"] != "admin" || bind["scope"] != "workspace" || bind["status"] != "created" {
+		t.Errorf("binding = %v, want {role:admin, scope:workspace, status:created}", prov["binding"])
+	}
+	if report, ok := prov["report"].([]any); !ok || len(report) != 3 {
+		t.Errorf("report = %v, want 3 outcome lines", prov["report"])
 	}
 
 	principal, _ := m["principal"].(map[string]any)
@@ -83,6 +92,9 @@ func TestBootstrapSessionProvisionsDefault(t *testing.T) {
 	if err := f.st.Pool.QueryRow(context.Background(),
 		`select id::text from iam.workspaces where name = 'default' and status = 'active'`).Scan(&wsID); err != nil {
 		t.Fatalf("default workspace: %v", err)
+	}
+	if ws["id"] != wsID {
+		t.Errorf("provisioned workspace id = %v, want %q", ws["id"], wsID)
 	}
 	var n int
 	if err := f.st.Pool.QueryRow(context.Background(),
@@ -125,8 +137,14 @@ func TestBootstrapSessionAdoptsOnRerun(t *testing.T) {
 		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
 	}
 	prov, _ := iamJSON(t, w)["provisioned"].(map[string]any)
-	if prov["workspace"] != "adopted" || prov["project"] != "adopted" || prov["binding"] != "created" {
-		t.Errorf("first run = %v, want adopted/adopted/created", prov)
+	wsOut, _ := prov["workspace"].(map[string]any)
+	projOut, _ := prov["project"].(map[string]any)
+	bindOut, _ := prov["binding"].(map[string]any)
+	if wsOut["status"] != "existing" || projOut["status"] != "existing" || bindOut["status"] != "created" {
+		t.Errorf("first run = %v, want workspace/project existing + binding created", prov)
+	}
+	if wsOut["id"] != ws.ID {
+		t.Errorf("adopted workspace id = %v, want %q", wsOut["id"], ws.ID)
 	}
 
 	// A second fresh token finds every row present.
@@ -137,8 +155,11 @@ func TestBootstrapSessionAdoptsOnRerun(t *testing.T) {
 		t.Fatalf("second bootstrap: %d %s", w.Code, w.Body.String())
 	}
 	prov2, _ := iamJSON(t, w)["provisioned"].(map[string]any)
-	if prov2["workspace"] != "adopted" || prov2["project"] != "adopted" || prov2["binding"] != "exists" {
-		t.Errorf("rerun = %v, want adopted/adopted/exists", prov2)
+	wsOut2, _ := prov2["workspace"].(map[string]any)
+	projOut2, _ := prov2["project"].(map[string]any)
+	bindOut2, _ := prov2["binding"].(map[string]any)
+	if wsOut2["status"] != "existing" || projOut2["status"] != "existing" || bindOut2["status"] != "existing" {
+		t.Errorf("rerun = %v, want all existing", prov2)
 	}
 	var n int
 	if err := f.st.Pool.QueryRow(ctx,
@@ -164,9 +185,8 @@ func TestBootstrapSessionProvisionFalse(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
 	}
-	prov, _ := iamJSON(t, w)["provisioned"].(map[string]any)
-	if prov["workspace"] != "skipped" || prov["project"] != "skipped" || prov["binding"] != "skipped" {
-		t.Errorf("provision=false = %v, want all skipped", prov)
+	if _, present := iamJSON(t, w)["provisioned"]; present {
+		t.Errorf("provisioned must be omitted entirely when provision=false: %s", w.Body.String())
 	}
 	var n int
 	if err := f.st.Pool.QueryRow(context.Background(),

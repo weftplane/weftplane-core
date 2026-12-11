@@ -47,14 +47,27 @@ type sessionCreated struct {
 	Provisioned  *bootstrapProvisioned `json:"provisioned,omitempty"`
 }
 
-// bootstrapProvisioned is the first-run provisioning outcome (§7.5): the
-// workspace/project/binding statuses plus a human-readable report. When
-// provision=false all three statuses are "skipped".
+// bootstrapProvisioned is the first-run provisioning outcome (§7.5). The
+// Console codes to this exact shape: status is "created" on first run and
+// "existing" when adopted idempotently; report mirrors the audit messages.
+// The whole object is omitted when provision=false.
 type bootstrapProvisioned struct {
-	Workspace string   `json:"workspace"`
-	Project   string   `json:"project"`
-	Binding   string   `json:"binding"`
-	Report    []string `json:"report"`
+	Workspace provisionedResource `json:"workspace"`
+	Project   provisionedResource `json:"project"`
+	Binding   provisionedBinding  `json:"binding"`
+	Report    []string            `json:"report"`
+}
+
+type provisionedResource struct {
+	Name   string `json:"name"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type provisionedBinding struct {
+	Role   string `json:"role"`
+	Scope  string `json:"scope"`
+	Status string `json:"status"`
 }
 type principalJSON struct {
 	Type        string  `json:"type"`
@@ -349,13 +362,10 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL, httpx.RequestID(r))
 	} else {
 		// Explicit opt-out keeps the pre-provisioning behavior: bootstrap
-		// user + platform admin binding + session only.
+		// user + platform admin binding + session only. The response omits
+		// `provisioned` entirely.
 		u, sess, err = s.st.BootstrapSession(r.Context(),
 			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
-		prov = store.BootstrapProvision{
-			Workspace: "skipped", Project: "skipped", Binding: "skipped",
-			Report: []string{"provisioning skipped (provision=false)"},
-		}
 	}
 	if errors.Is(err, store.ErrUnknownToken) {
 		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
@@ -365,17 +375,21 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		internal(w, r)
 		return
 	}
-	// Complete the write-ahead rows the provisioning transaction committed
-	// (workspace.create, project.create, binding.create); a skipped run has
-	// none.
-	for _, a := range prov.Audits {
-		s.completeAudit(r.Context(), a, "success", nil)
+	var provisioned *bootstrapProvisioned
+	if provision {
+		// Complete the write-ahead rows the provisioning transaction
+		// committed (workspace.create, project.create, binding.create).
+		for _, a := range prov.Audits {
+			s.completeAudit(r.Context(), a, "success", nil)
+		}
+		provisioned = &bootstrapProvisioned{
+			Workspace: provisionedResource{Name: prov.Workspace.Name, ID: prov.Workspace.ID, Status: prov.Workspace.Status},
+			Project:   provisionedResource{Name: prov.Project.Name, ID: prov.Project.ID, Status: prov.Project.Status},
+			Binding:   provisionedBinding{Role: prov.Binding.Role, Scope: prov.Binding.Scope, Status: prov.Binding.Status},
+			Report:    prov.Report,
+		}
 	}
-	s.writeSessionWith(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh,
-		&bootstrapProvisioned{
-			Workspace: prov.Workspace, Project: prov.Project,
-			Binding: prov.Binding, Report: prov.Report,
-		})
+	s.writeSessionWith(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh, provisioned)
 }
 
 func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string) {
