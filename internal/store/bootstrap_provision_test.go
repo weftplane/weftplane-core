@@ -6,6 +6,7 @@ package store
 // a crashed first run.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -66,13 +67,20 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 	if len(prov.Report) != 3 {
 		t.Errorf("report = %v, want 3 outcome lines", prov.Report)
 	}
-	if len(prov.Audits) != 3 {
-		t.Fatalf("audits = %d, want 3 (workspace.create, project.create, binding.create)", len(prov.Audits))
+	if len(prov.Audits) != 4 {
+		t.Fatalf("audits = %d, want 4 (platform binding.create, workspace.create, project.create, workspace binding.create)", len(prov.Audits))
 	}
+	platformAudited := false
 	for _, a := range prov.Audits {
 		if a.ID == "" {
 			t.Errorf("audit %q has no assigned id", a.Action)
 		}
+		if a.Action == "binding.create" && bytes.Contains(a.Payload, []byte(`"scope":"platform"`)) {
+			platformAudited = true
+		}
+	}
+	if !platformAudited {
+		t.Errorf("platform-admin grant was not audited: %+v", prov.Audits)
 	}
 
 	// The workspace and project exist with the deterministic namespace.
@@ -113,12 +121,12 @@ func TestPGBootstrapSessionProvisioned(t *testing.T) {
 		t.Errorf("platform admin bindings = %d (err %v)", n, err)
 	}
 
-	// The three write-ahead rows landed under the handler's request id.
+	// The four write-ahead rows landed under the handler's request id.
 	if err := st.Pool.QueryRow(ctx,
 		`select count(*) from events.audit_log
 		  where request_id = $1 and action in ('workspace.create','project.create','binding.create')`,
-		reqID).Scan(&n); err != nil || n != 3 {
-		t.Errorf("audit rows = %d (err %v), want 3", n, err)
+		reqID).Scan(&n); err != nil || n != 4 {
+		t.Errorf("audit rows = %d (err %v), want 4", n, err)
 	}
 
 	// A second run with a fresh token adopts the existing rows and skips
@@ -212,6 +220,103 @@ func TestPGBootstrapSessionProvisionedRollback(t *testing.T) {
 	}
 	if prov.Workspace.Status != "created" || prov.Project.Status != "created" || prov.Binding.Status != "created" {
 		t.Errorf("retry statuses = %+v, want created/created/created", prov)
+	}
+}
+
+// TestPGBootstrapSessionProvisionedDisabledUser proves a disabled bootstrap
+// account is refused before a session opens, and the token burn rolls back
+// with the rest of the transaction (the token stays usable).
+func TestPGBootstrapSessionProvisionedDisabledUser(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	resetDefaultWorkspace(t, st)
+
+	// The bootstrap admin is a package-wide singleton: seed it, disable it,
+	// and restore it for the other tests in this shared container.
+	u, err := st.UpsertUser(ctx, bootstrapIssuer, bootstrapSubject, nil, nil)
+	if err != nil {
+		t.Fatalf("seed bootstrap user: %v", err)
+	}
+	if _, err := st.SetUserStatus(ctx, u.ID, "disabled", &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); err != nil {
+		t.Fatalf("disable bootstrap user: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := st.SetUserStatus(context.Background(), u.ID, "active", &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); err != nil {
+			t.Errorf("restore bootstrap user: %v", err)
+		}
+	})
+
+	hash := tokenHash("boot-disabled-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	if _, _, _, err := st.BootstrapSessionProvisioned(ctx, hash, "cli", nil, tokenHash("dis-"+UUIDv7()), time.Hour, "req-"+UUIDv7()); !errors.Is(err, ErrUserDisabled) {
+		t.Fatalf("disabled bootstrap = %v, want ErrUserDisabled", err)
+	}
+
+	var used bool
+	if err := st.Pool.QueryRow(ctx,
+		`select used_at is not null from iam.bootstrap_tokens where token_hash = $1`, hash).Scan(&used); err != nil {
+		t.Fatalf("token state: %v", err)
+	}
+	if used {
+		t.Error("token burned despite the disabled-account rollback")
+	}
+	var n int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("default workspace = %d (err %v), want none after rollback", n, err)
+	}
+}
+
+// TestPGBootstrapSessionProvisionedRevivesSuspended proves bootstrap adopts
+// a suspended/soft-deleted default workspace and project and revives them to
+// active rather than stranding the install on a dead workspace.
+func TestPGBootstrapSessionProvisionedRevivesSuspended(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	resetDefaultWorkspace(t, st)
+
+	wsID := UUIDv7()
+	if _, err := st.Pool.Exec(ctx, `
+		insert into iam.workspaces (id, name, display_name, status, deleted_at)
+		values ($1::uuid, 'default', 'Default', 'suspended', now())`, wsID); err != nil {
+		t.Fatalf("seed suspended workspace: %v", err)
+	}
+	projID := UUIDv7()
+	if _, err := st.Pool.Exec(ctx, `
+		insert into iam.projects (id, workspace_id, name, namespace, status, deleted_at)
+		values ($1::uuid, $2::uuid, 'default', $3, 'suspended', now())`,
+		projID, wsID, ProjectNamespace("default", "default")); err != nil {
+		t.Fatalf("seed suspended project: %v", err)
+	}
+
+	hash := tokenHash("boot-revive-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	_, _, prov, err := st.BootstrapSessionProvisioned(ctx, hash, "cli", nil, tokenHash("rev-"+UUIDv7()), time.Hour, "req-"+UUIDv7())
+	if err != nil {
+		t.Fatalf("provisioned bootstrap: %v", err)
+	}
+	if prov.Workspace.Status != "existing" || prov.Workspace.ID != wsID {
+		t.Errorf("workspace = %+v, want existing %s", prov.Workspace, wsID)
+	}
+	if prov.Project.Status != "existing" || prov.Project.ID != projID {
+		t.Errorf("project = %+v, want existing %s", prov.Project, projID)
+	}
+
+	var status string
+	var deleted bool
+	if err := st.Pool.QueryRow(ctx,
+		`select status, deleted_at is not null from iam.workspaces where id = $1::uuid`, wsID).
+		Scan(&status, &deleted); err != nil || status != "active" || deleted {
+		t.Errorf("workspace after adopt: status=%q deleted=%v err=%v, want active/live", status, deleted, err)
+	}
+	if err := st.Pool.QueryRow(ctx,
+		`select status, deleted_at is not null from iam.projects where id = $1::uuid`, projID).
+		Scan(&status, &deleted); err != nil || status != "active" || deleted {
+		t.Errorf("project after adopt: status=%q deleted=%v err=%v, want active/live", status, deleted, err)
 	}
 }
 

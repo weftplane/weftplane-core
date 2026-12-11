@@ -61,6 +61,14 @@ func TestClusterCreatePAOnly(t *testing.T) {
 	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":""}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("blank name = %d, want 400", w.Code)
 	}
+	// ':' would collide with the /v1/clusters/{name}:rotate-token suffix and
+	// hijack the rotate URL; control characters are unsafe everywhere.
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x:rotate-token"}`, f.pa); w.Code != http.StatusBadRequest {
+		t.Errorf("colon name = %d, want 400", w.Code)
+	}
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"bad\u0001name"}`, f.pa); w.Code != http.StatusBadRequest {
+		t.Errorf("control-char name = %d, want 400", w.Code)
+	}
 	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x","labels":[]}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("non-object labels = %d, want 400", w.Code)
 	}
@@ -180,6 +188,9 @@ func TestClusterDeleteIdempotent(t *testing.T) {
 	if w := iamDo(f, t, http.MethodDelete, "/v1/clusters/"+name, "", f.admin); w.Code != http.StatusForbidden {
 		t.Errorf("ws admin delete = %d, want 403", w.Code)
 	}
+	if w := iamDo(f, t, http.MethodDelete, "/v1/clusters/"+name, "", ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated delete = %d, want 401", w.Code)
+	}
 	if w := iamDo(f, t, http.MethodDelete, "/v1/clusters/"+name, "", f.pa); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
@@ -242,6 +253,9 @@ func TestClusterRotateToken(t *testing.T) {
 	if w := iamDo(f, t, http.MethodPost, "/v1/clusters/"+name+":rotate-token", "", f.admin); w.Code != http.StatusForbidden {
 		t.Errorf("ws admin rotate = %d, want 403", w.Code)
 	}
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters/"+name+":rotate-token", "", ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("unauthenticated rotate = %d, want 401", w.Code)
+	}
 	w = iamDo(f, t, http.MethodPost, "/v1/clusters/"+name+":rotate-token", "", f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
@@ -289,7 +303,7 @@ func TestIdentityMappingHandlers(t *testing.T) {
 		t.Fatalf("user bob: %v", err)
 	}
 
-	principal := "system:serviceaccount:default:demo"
+	principal := "system:serviceaccount:default:demo-" + store.UUIDv7()
 	base := "/v1/clusters/" + name + "/identity_mappings"
 	w := iamDo(f, t, http.MethodPost, base,
 		`{"k8sPrincipal":"`+principal+`","principalId":"`+alice.ID+`"}`, f.pa)
@@ -300,14 +314,27 @@ func TestIdentityMappingHandlers(t *testing.T) {
 		t.Errorf("upsert body = %v", m)
 	}
 
-	// Upsert overwrites the target user.
+	// A different user is a global conflict, not an overwrite: mappings are
+	// global by k8s principal (Gate ignores cluster_name).
 	w = iamDo(f, t, http.MethodPost, base,
 		`{"k8sPrincipal":"`+principal+`","principalId":"`+bob.ID+`"}`, f.pa)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("overwrite: %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusConflict {
+		t.Fatalf("different user = %d, want 409: %s", w.Code, w.Body.String())
 	}
-	if m := iamJSON(t, w); m["principalId"] != bob.ID {
-		t.Errorf("overwrite body = %v", m)
+	if m := iamJSON(t, w); !strings.Contains(m["type"].(string), "identity-mapping-conflict") {
+		t.Errorf("problem type = %v, want identity-mapping-conflict", m["type"])
+	}
+
+	// The same user on another cluster is idempotent (provenance rows).
+	cluster2 := uniqueName("idmap-cl2")
+	if _, err := f.st.RegisterCluster(ctx, cluster2, nil); err != nil {
+		t.Fatalf("register cluster2: %v", err)
+	}
+	base2 := "/v1/clusters/" + cluster2 + "/identity_mappings"
+	w = iamDo(f, t, http.MethodPost, base2,
+		`{"k8sPrincipal":"`+principal+`","principalId":"`+alice.ID+`"}`, f.pa)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("cross-cluster same user = %d, want 201: %s", w.Code, w.Body.String())
 	}
 
 	w = iamDo(f, t, http.MethodGet, base, "", f.pa)
@@ -322,8 +349,9 @@ func TestIdentityMappingHandlers(t *testing.T) {
 		t.Errorf("list = %v", rows)
 	}
 
-	// ServeMux decodes the URL-escaped principal before PathValue.
-	delPath := base + "/system%3Aserviceaccount%3Adefault%3Ademo"
+	// DELETE removes the principal's rows on EVERY cluster, not just this
+	// one. ServeMux decodes the URL-escaped principal before PathValue.
+	delPath := base + "/" + strings.ReplaceAll(principal, ":", "%3A")
 	if w := iamDo(f, t, http.MethodDelete, delPath, "", f.pa); w.Code != http.StatusNoContent {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
@@ -333,6 +361,10 @@ func TestIdentityMappingHandlers(t *testing.T) {
 	w = iamDo(f, t, http.MethodGet, base, "", f.pa)
 	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != 0 {
 		t.Errorf("list after delete = %v (err %v)", rows, err)
+	}
+	w = iamDo(f, t, http.MethodGet, base2, "", f.pa)
+	if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil || len(rows) != 0 {
+		t.Errorf("cluster2 list after global delete = %v (err %v)", rows, err)
 	}
 
 	// Only an active iam.users row is mappable.
@@ -351,6 +383,18 @@ func TestIdentityMappingHandlers(t *testing.T) {
 		`{"k8sPrincipal":"nobody","principalId":"`+bob.ID+`"}`, f.pa)
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Errorf("disabled principal = %d, want 422", w.Code)
+	}
+
+	// Service-account ids are never iam.users rows: refused explicitly.
+	sa, err := f.st.CreateServiceAccount(ctx, f.ws.ID, uniqueName("idmap-sa"), nil, store.UUIDv7(),
+		&store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()})
+	if err != nil {
+		t.Fatalf("create service account: %v", err)
+	}
+	w = iamDo(f, t, http.MethodPost, base,
+		`{"k8sPrincipal":"sa-`+store.UUIDv7()+`","principalId":"`+sa.ID+`"}`, f.pa)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Errorf("service-account principal = %d, want 422", w.Code)
 	}
 
 	// Body validation.
@@ -383,6 +427,170 @@ func TestIdentityMappingHandlers(t *testing.T) {
 	}
 	if w := iamDo(f, t, http.MethodDelete, base+"/x", "", f.admin); w.Code != http.StatusForbidden {
 		t.Errorf("ws admin delete = %d, want 403", w.Code)
+	}
+}
+
+// Malformed rotate actions are 404s with no side effects: neither the
+// unsuffixed segment nor a near-miss suffix may revoke or mint a token.
+func TestClusterRotateMalformedNoSideEffects(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	ctx := context.Background()
+	name := uniqueName("rot-mal")
+
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+	cluster, err := f.st.GetClusterByName(ctx, name)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+
+	// No action suffix: POST /v1/clusters/{clusterAction} matches but the
+	// handler cannot split a known action.
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters/"+name, "", f.pa); w.Code != http.StatusNotFound {
+		t.Errorf("unsuffixed action = %d, want 404", w.Code)
+	}
+	// Near-miss suffix: not the documented action.
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters/"+name+":rotate-tokenx", "", f.pa); w.Code != http.StatusNotFound {
+		t.Errorf("near-miss suffix = %d, want 404", w.Code)
+	}
+
+	// No side effects: the registration token is still live and no rotate
+	// audit row was written for the cluster.
+	var live, audits int
+	if err := f.st.Pool.QueryRow(ctx, `
+		select count(*) from iam.agent_bootstrap_tokens
+		 where cluster_id = $1::uuid and revoked_at is null and used_at is null`, cluster.ID).Scan(&live); err != nil || live != 1 {
+		t.Errorf("live tokens = %d (err %v), want the untouched registration token", live, err)
+	}
+	if err := f.st.Pool.QueryRow(ctx, `
+		select count(*) from events.audit_log
+		 where action = 'cluster.rotate_token' and resource_id = $1`, cluster.ID).Scan(&audits); err != nil || audits != 0 {
+		t.Errorf("rotate audit rows = %d (err %v), want 0", audits, err)
+	}
+}
+
+// A 204 DELETE with an Idempotency-Key settles instead of staying in flight:
+// the retry replays 204 (no body) rather than 409. Exercised through the
+// identity-mapping delete, the idempotent-wrapped 204 route.
+func TestIdentityMappingDeleteIdempotencyKeyReplays204(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	ctx := context.Background()
+	name := uniqueName("del-idem")
+	if _, err := f.st.RegisterCluster(ctx, name, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	alice, err := f.st.UpsertUser(ctx, "https://idem.example", "alice-"+store.UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	principal := "system:serviceaccount:default:idem-" + store.UUIDv7()
+	if _, err := f.st.UpsertIdentityMapping(ctx, name, principal, alice.ID, store.UUIDv7(),
+		&store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+		t.Fatalf("seed mapping: %v", err)
+	}
+
+	key := "del-" + store.UUIDv7()
+	path := "/v1/clusters/" + name + "/identity_mappings/" + principal
+	target := "/v1/clusters/" + name + "/identity_mappings/" + strings.ReplaceAll(principal, ":", "%3A")
+
+	w := iamDoIdem(f, t, http.MethodDelete, target, "", f.pa, key)
+	if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+		t.Fatalf("delete: %d %q, want 204 with no body", w.Code, w.Body.String())
+	}
+	w = iamDoIdem(f, t, http.MethodDelete, target, "", f.pa, key)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("replay = %d, want 204 (not 409 in-flight)", w.Code)
+	}
+	if w.Body.Len() != 0 {
+		t.Errorf("replay body = %q, want empty", w.Body.String())
+	}
+
+	h := idempotencyScope(key, f.pa, http.MethodDelete, path)
+	var status int
+	var body string
+	if err := f.st.Pool.QueryRow(ctx,
+		`select response_status, response_body::text from iam.idempotency_keys where key_hash = $1`,
+		h[:]).Scan(&status, &body); err != nil {
+		t.Fatalf("idempotency row: %v", err)
+	}
+	if status != http.StatusNoContent || body != "null" {
+		t.Errorf("settled row = status %d body %q, want 204/null", status, body)
+	}
+}
+
+// A rotate-token replay must not leak the one-time token: the persisted
+// response body blanks it (SHA-256 at rest), so the replayed 201 carries
+// bootstrapToken "" while the live response carried the real token.
+func TestClusterRotateTokenReplayOmitsToken(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	ctx := context.Background()
+	name := uniqueName("rot-idem")
+
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("register: %d %s", w.Code, w.Body.String())
+	}
+	cluster, err := f.st.GetClusterByName(ctx, name)
+	if err != nil {
+		t.Fatalf("cluster: %v", err)
+	}
+
+	key := "rot-" + store.UUIDv7()
+	path := "/v1/clusters/" + name + ":rotate-token"
+	w = iamDoIdem(f, t, http.MethodPost, path, "", f.pa, key)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("rotate: %d %s", w.Code, w.Body.String())
+	}
+	liveToken, _ := iamJSON(t, w)["bootstrapToken"].(string)
+	if liveToken == "" {
+		t.Fatalf("live rotate response carried no token: %s", w.Body.String())
+	}
+
+	// Retry with the same key: the handler must not run; the replayed body
+	// omits the token.
+	w = iamDoIdem(f, t, http.MethodPost, path, "", f.pa, key)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("replay: %d %s", w.Code, w.Body.String())
+	}
+	m := iamJSON(t, w)
+	if tok, _ := m["bootstrapToken"].(string); tok != "" {
+		t.Errorf("replayed bootstrapToken = %q, want empty", tok)
+	}
+	if _, ok := m["expiresAt"].(string); !ok {
+		t.Errorf("replay dropped expiresAt: %v", m)
+	}
+
+	// The persisted replay body never holds the plaintext token.
+	h := idempotencyScope(key, f.pa, http.MethodPost, path)
+	var body string
+	if err := f.st.Pool.QueryRow(ctx,
+		`select response_body::text from iam.idempotency_keys where key_hash = $1`,
+		h[:]).Scan(&body); err != nil {
+		t.Fatalf("idempotency row: %v", err)
+	}
+	if strings.Contains(body, liveToken) {
+		t.Errorf("persisted replay body contains the plaintext token")
+	}
+	var persisted map[string]any
+	if err := json.Unmarshal([]byte(body), &persisted); err != nil {
+		t.Fatalf("decode persisted body: %v: %s", err, body)
+	}
+	if tok, _ := persisted["bootstrapToken"].(string); tok != "" {
+		t.Errorf("persisted bootstrapToken = %q, want empty", tok)
+	}
+
+	// The replay minted nothing: exactly one live token remains, and it is
+	// the one the live response handed out.
+	var live int
+	if err := f.st.Pool.QueryRow(ctx, `
+		select count(*) from iam.agent_bootstrap_tokens
+		 where cluster_id = $1::uuid and revoked_at is null and used_at is null`, cluster.ID).Scan(&live); err != nil || live != 1 {
+		t.Errorf("live tokens = %d (err %v), want 1", live, err)
+	}
+	if id, err := f.st.BurnAgentBootstrapToken(ctx, auth.TokenHash(liveToken)); err != nil || id != cluster.ID {
+		t.Errorf("live token burn = %q %v, want %q", id, err, cluster.ID)
 	}
 }
 

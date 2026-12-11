@@ -4,6 +4,7 @@ package store
 // (revoke unused tokens), token rotation, and the PA mapping surface.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,10 @@ func TestPGIdentityMappings(t *testing.T) {
 	if _, err := st.RegisterCluster(ctx, cluster, nil); err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	cluster2 := uniqueName("idmap2")
+	if _, err := st.RegisterCluster(ctx, cluster2, nil); err != nil {
+		t.Fatalf("register cluster2: %v", err)
+	}
 	alice, err := st.UpsertUser(ctx, "https://idmap.example", "alice-"+UUIDv7(), nil, nil)
 	if err != nil {
 		t.Fatalf("user alice: %v", err)
@@ -133,7 +138,9 @@ func TestPGIdentityMappings(t *testing.T) {
 		t.Fatalf("user bob: %v", err)
 	}
 
-	principal := "system:serviceaccount:default:demo"
+	// Mappings are global by principal, so each test needs its own principal
+	// string (a shared one would collide with other tests' rows).
+	principal := "system:serviceaccount:default:demo-" + UUIDv7()
 	audit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
 	m, err := st.UpsertIdentityMapping(ctx, cluster, principal, alice.ID, UUIDv7(), audit)
 	if err != nil {
@@ -146,10 +153,19 @@ func TestPGIdentityMappings(t *testing.T) {
 		t.Errorf("upsert audit row was not appended")
 	}
 
-	// Upsert overwrites the target user without a duplicate row.
-	m, err = st.UpsertIdentityMapping(ctx, cluster, principal, bob.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()})
-	if err != nil || m.PrincipalID == nil || *m.PrincipalID != bob.ID {
-		t.Errorf("overwrite = %+v %v", m, err)
+	// Same user on another cluster is idempotent: the Gate lookup ignores
+	// cluster_name, so one principal may be recorded per cluster for one user.
+	m, err = st.UpsertIdentityMapping(ctx, cluster2, principal, alice.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()})
+	if err != nil || m.PrincipalID == nil || *m.PrincipalID != alice.ID {
+		t.Errorf("cross-cluster same user = %+v %v, want success", m, err)
+	}
+
+	// A different user is a global conflict, on the same cluster or another.
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, principal, bob.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrIdentityMappingConflict) {
+		t.Errorf("same-cluster different user = %v, want ErrIdentityMappingConflict", err)
+	}
+	if _, err := st.UpsertIdentityMapping(ctx, cluster2, principal, bob.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrIdentityMappingConflict) {
+		t.Errorf("cross-cluster different user = %v, want ErrIdentityMappingConflict", err)
 	}
 
 	rows, err := st.ListIdentityMappings(ctx, cluster)
@@ -158,7 +174,7 @@ func TestPGIdentityMappings(t *testing.T) {
 	}
 
 	// Only an active iam.users row is mappable.
-	if _, err := st.UpsertIdentityMapping(ctx, cluster, "nobody", UUIDv7(), UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrInvalidPrincipal) {
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, "nobody-"+UUIDv7(), UUIDv7(), UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrInvalidPrincipal) {
 		t.Errorf("unknown principal = %v, want ErrInvalidPrincipal", err)
 	}
 	if _, err := st.SetUserStatus(ctx, bob.ID, "disabled", &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); err != nil {
@@ -168,14 +184,29 @@ func TestPGIdentityMappings(t *testing.T) {
 		t.Errorf("disabled principal = %v, want ErrInvalidPrincipal", err)
 	}
 
-	deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{ActorType: "user", ActorID: UUIDv7()})
+	// Global delete removes every cluster's row for the principal and audits
+	// the removed clusters and user id.
+	delAudit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, delAudit)
 	if err != nil || !deleted {
-		t.Errorf("delete = %v %v, want true", deleted, err)
+		t.Fatalf("delete = %v %v, want true", deleted, err)
 	}
-	if deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{}); err != nil || deleted {
-		t.Errorf("second delete = %v %v, want false", deleted, err)
+	if delAudit.ID == "" {
+		t.Errorf("delete audit row was not appended")
+	}
+	if !bytes.Contains(delAudit.Payload, []byte(alice.ID)) {
+		t.Errorf("delete payload %s must carry the removed user id %s", delAudit.Payload, alice.ID)
+	}
+	if !bytes.Contains(delAudit.Payload, []byte(cluster)) || !bytes.Contains(delAudit.Payload, []byte(cluster2)) {
+		t.Errorf("delete payload %s must name both clusters", delAudit.Payload)
 	}
 	if rows, err := st.ListIdentityMappings(ctx, cluster); err != nil || len(rows) != 0 {
 		t.Errorf("list after delete = %+v %v", rows, err)
+	}
+	if rows, err := st.ListIdentityMappings(ctx, cluster2); err != nil || len(rows) != 0 {
+		t.Errorf("cluster2 list after delete = %+v %v", rows, err)
+	}
+	if deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{}); err != nil || deleted {
+		t.Errorf("second delete = %v %v, want false", deleted, err)
 	}
 }

@@ -91,6 +91,28 @@ func iamDo(f *iamFixture, t *testing.T, method, path, body, userID string) *http
 	return w
 }
 
+// iamDoIdem is iamDo with an Idempotency-Key header, exercising the real
+// claim/complete store path through the fixture's mux.
+func iamDoIdem(f *iamFixture, t *testing.T, method, path, body, userID, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	var rd io.Reader
+	if body != "" {
+		rd = strings.NewReader(body)
+	}
+	r := httptest.NewRequest(method, path, rd)
+	if userID != "" {
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{},
+			Principal{Type: rbac.SubjectUser, ID: userID}))
+	}
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
+	r.Header.Set("Idempotency-Key", key)
+	w := httptest.NewRecorder()
+	f.handler.ServeHTTP(w, r)
+	return w
+}
+
 func iamJSON(t *testing.T, w *httptest.ResponseRecorder) map[string]any {
 	t.Helper()
 	var m map[string]any

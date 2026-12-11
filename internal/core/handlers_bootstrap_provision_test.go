@@ -108,6 +108,21 @@ func TestBootstrapSessionProvisionsDefault(t *testing.T) {
 		wsID, uid).Scan(&n); err != nil || n != 1 {
 		t.Errorf("workspace admin binding = %d (err %v)", n, err)
 	}
+
+	// The write-ahead provisioning rows — including the platform-admin grant
+	// — settle to outcome=success under the bootstrap request id.
+	reqID := w.Header().Get("X-Request-Id")
+	if reqID == "" {
+		t.Fatalf("no X-Request-Id on the bootstrap response")
+	}
+	var audited, failed int
+	if err := f.st.Pool.QueryRow(context.Background(), `
+		select count(*), count(*) filter (where outcome <> 'success')
+		  from events.audit_log
+		 where request_id = $1 and action in ('workspace.create','project.create','binding.create')`,
+		reqID).Scan(&audited, &failed); err != nil || audited != 4 || failed != 0 {
+		t.Errorf("provisioning audits = %d (%d not success, err %v), want 4/0", audited, failed, err)
+	}
 }
 
 func TestBootstrapSessionAdoptsOnRerun(t *testing.T) {
@@ -192,6 +207,55 @@ func TestBootstrapSessionProvisionFalse(t *testing.T) {
 	if err := f.st.Pool.QueryRow(context.Background(),
 		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("default workspace = %d (err %v), want absent", n, err)
+	}
+}
+
+// TestBootstrapSessionDisabledUser403 proves a disabled bootstrap account is
+// refused with 403 and the token burn rolls back (the token stays usable).
+func TestBootstrapSessionDisabledUser403(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+	ctx := context.Background()
+
+	// The bootstrap admin is a package-wide singleton: disable it, then
+	// restore it for the other tests in this shared container.
+	var uid string
+	if err := f.st.Pool.QueryRow(ctx,
+		`select id::text from iam.users where issuer = $1 and subject = $2`,
+		"https://bootstrap.weftplane.internal", "bootstrap-admin").Scan(&uid); err != nil {
+		t.Fatalf("bootstrap user: %v", err)
+	}
+	if _, err := f.st.SetUserStatus(ctx, uid, "disabled", &store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+		t.Fatalf("disable bootstrap user: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := f.st.SetUserStatus(context.Background(), uid, "active", &store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+			t.Errorf("restore bootstrap user: %v", err)
+		}
+	})
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli"}`, "")
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("disabled bootstrap = %d, want 403: %s", w.Code, w.Body.String())
+	}
+	if m := iamJSON(t, w); !strings.Contains(m["type"].(string), "user-disabled") {
+		t.Errorf("problem type = %v, want user-disabled", m["type"])
+	}
+	var used bool
+	if err := f.st.Pool.QueryRow(ctx,
+		`select used_at is not null from iam.bootstrap_tokens where token_hash = $1`,
+		auth.TokenHash(tok)).Scan(&used); err != nil {
+		t.Fatalf("token state: %v", err)
+	}
+	if used {
+		t.Error("token burned despite the disabled-account rollback")
 	}
 }
 
