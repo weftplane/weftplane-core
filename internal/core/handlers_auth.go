@@ -36,13 +36,25 @@ func decodeJSON(r *http.Request, v any) error {
 	return nil
 }
 
-// sessionCreated is the §5.3 SessionCreated shape.
+// sessionCreated is the §5.3 SessionCreated shape. Provisioned rides only
+// the bootstrap response; every other session response omits it.
 type sessionCreated struct {
-	AccessToken  string        `json:"accessToken"`
-	RefreshToken string        `json:"refreshToken"`
-	TokenType    string        `json:"tokenType"`
-	ExpiresAt    time.Time     `json:"expiresAt"`
-	Principal    principalJSON `json:"principal"`
+	AccessToken  string                `json:"accessToken"`
+	RefreshToken string                `json:"refreshToken"`
+	TokenType    string                `json:"tokenType"`
+	ExpiresAt    time.Time             `json:"expiresAt"`
+	Principal    principalJSON         `json:"principal"`
+	Provisioned  *bootstrapProvisioned `json:"provisioned,omitempty"`
+}
+
+// bootstrapProvisioned is the first-run provisioning outcome (§7.5): the
+// workspace/project/binding statuses plus a human-readable report. When
+// provision=false all three statuses are "skipped".
+type bootstrapProvisioned struct {
+	Workspace string   `json:"workspace"`
+	Project   string   `json:"project"`
+	Binding   string   `json:"binding"`
+	Report    []string `json:"report"`
 }
 type principalJSON struct {
 	Type        string  `json:"type"`
@@ -293,6 +305,9 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		Token       string  `json:"token"`
 		Client      string  `json:"client"`
 		DeviceLabel *string `json:"deviceLabel"`
+		// Provision defaults to true (absent = provision): the first-run
+		// convenience is on unless the caller explicitly opts out.
+		Provision *bool `json:"provision"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Client != "cli" && req.Client != "console" {
 		httpx.WriteProblem(w, r, httpx.Problem{
@@ -323,7 +338,25 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		internal(w, r)
 		return
 	}
-	u, sess, err := s.st.BootstrapSession(r.Context(), auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
+	provision := req.Provision == nil || *req.Provision
+	var (
+		u    store.User
+		sess store.Session
+		prov store.BootstrapProvision
+	)
+	if provision {
+		u, sess, prov, err = s.st.BootstrapSessionProvisioned(r.Context(),
+			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL, httpx.RequestID(r))
+	} else {
+		// Explicit opt-out keeps the pre-provisioning behavior: bootstrap
+		// user + platform admin binding + session only.
+		u, sess, err = s.st.BootstrapSession(r.Context(),
+			auth.TokenHash(req.Token), req.Client, req.DeviceLabel, refreshHash, SessionTTL)
+		prov = store.BootstrapProvision{
+			Workspace: "skipped", Project: "skipped", Binding: "skipped",
+			Report: []string{"provisioning skipped (provision=false)"},
+		}
+	}
 	if errors.Is(err, store.ErrUnknownToken) {
 		s.unauthenticated(w, r) // unknown, burned, or expired — one shape (§7.1)
 		return
@@ -332,10 +365,24 @@ func (s *Server) handleBootstrapSession(w http.ResponseWriter, r *http.Request) 
 		internal(w, r)
 		return
 	}
-	s.writeSession(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh)
+	// Complete the write-ahead rows the provisioning transaction committed
+	// (workspace.create, project.create, binding.create); a skipped run has
+	// none.
+	for _, a := range prov.Audits {
+		s.completeAudit(r.Context(), a, "success", nil)
+	}
+	s.writeSessionWith(w, r, http.StatusCreated, u.ID, u.DisplayName, u.Email, sess, refresh,
+		&bootstrapProvisioned{
+			Workspace: prov.Workspace, Project: prov.Project,
+			Binding: prov.Binding, Report: prov.Report,
+		})
 }
 
 func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string) {
+	s.writeSessionWith(w, r, status, userID, displayName, email, sess, refresh, nil)
+}
+
+func (s *Server) writeSessionWith(w http.ResponseWriter, r *http.Request, status int, userID string, displayName, email *string, sess store.Session, refresh string, provisioned *bootstrapProvisioned) {
 	access, err := s.signer.Mint(userID, "user", sess.ID, time.Now())
 	if err != nil {
 		internal(w, r)
@@ -349,6 +396,7 @@ func (s *Server) writeSession(w http.ResponseWriter, r *http.Request, status int
 		TokenType:    "Bearer",
 		ExpiresAt:    sess.ExpiresAt,
 		Principal:    principalJSON{Type: "user", ID: userID, DisplayName: displayName, Email: email},
+		Provisioned:  provisioned,
 	})
 }
 

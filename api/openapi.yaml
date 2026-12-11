@@ -1834,6 +1834,180 @@ paths:
               schema: { $ref: "#/components/schemas/Cluster" }
         default:
           $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    get:
+      tags: [fleet]
+      summary: Cluster detail
+      description: |
+        Platform-admin only. Registry identity, labels, and last agent
+        sighting for one cluster. Retired clusters remain readable and
+        report `status: retired`; an unknown name is 404.
+      operationId: getCluster
+      x-required-role: PA
+      responses:
+        "200":
+          description: The cluster registry row.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterDetail" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [fleet]
+      summary: Retire a workload cluster
+      description: |
+        Platform-admin only. Sets `revoked_at` and `status: retired`, and
+        revokes every unused bootstrap token for the cluster in the same
+        transaction. Idempotent: an already-retired cluster is also 204
+        (no second audit row). Agents holding burned tokens are not
+        retroactively cut off here — retire the Agent workload separately.
+      operationId: deleteCluster
+      x-required-role: PA
+      responses:
+        "204":
+          description: Cluster retired (or already retired).
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}:rotate-token:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    post:
+      tags: [fleet]
+      summary: Rotate a cluster's bootstrap token
+      description: |
+        Platform-admin only. Revokes the cluster's prior unused bootstrap
+        tokens and stages a fresh single-use `wfp_abt_` token (≤ 30 d
+        validity, SHA-256 at rest). The new token is returned exactly once
+        and must be staged before the Agent re-registers. Missing or
+        retired clusters are 404.
+      operationId: rotateClusterToken
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Replacement token staged; shown once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterBootstrapToken" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}/identity_mappings:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+    get:
+      tags: [fleet]
+      summary: List identity mappings
+      description: |
+        Platform-admin only. Lists the cluster's Kubernetes-principal →
+        Core-user mappings, oldest-first. A missing cluster is 404.
+
+        Gate resolves mappings by k8s principal alone; `cluster_name` is
+        recorded for provenance and is not part of the lookup key.
+      operationId: listIdentityMappings
+      x-required-role: PA
+      responses:
+        "200":
+          description: The cluster's mappings.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/IdentityMapping" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [fleet]
+      summary: Upsert an identity mapping
+      description: |
+        Platform-admin only. Creates or overwrites the mapping for
+        (`cluster_name`, `k8s_principal`). `principalId` must name an
+        active human user (`iam.users`); disabled users and service
+        accounts are refused with 422 `invalid-principal`. A missing
+        cluster is 404.
+      operationId: upsertIdentityMapping
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/IdentityMappingCreate" }
+      responses:
+        "201":
+          description: Mapping created or overwritten.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IdentityMapping" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/clusters/{name}/identity_mappings/{principal}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: name
+        in: path
+        required: true
+        schema: { type: string, maxLength: 255 }
+      - name: principal
+        in: path
+        required: true
+        description: |
+          The Kubernetes principal, URL-encoded (e.g.
+          `system%3Aserviceaccount%3Adefault%3Asa`).
+        schema: { type: string, maxLength: 255 }
+    delete:
+      tags: [fleet]
+      summary: Delete an identity mapping
+      description: |
+        Platform-admin only. Removes the mapping for the given k8s
+        principal. Idempotent: an absent mapping is also 204 (no audit
+        row). A missing cluster is 404.
+      operationId: deleteIdentityMapping
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Mapping removed (or already absent).
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
 components:
   securitySchemes:
     bearerAuth:
@@ -1947,6 +2121,29 @@ components:
       properties:
         token: { type: string, description: Single-use 24 h bootstrap token. }
         client: { type: string, enum: [cli, console] }
+        provision:
+          type: boolean
+          default: true
+          description: |
+            First-run provisioning (default true). When true, the same
+            transaction that burns the token also upserts the bootstrap
+            user, grants the platform-scope admin binding, creates or
+            adopts workspace `default` and project `default`, and grants
+            the bootstrap user workspace-scope `admin` on `default`.
+            When false, only the bootstrap user, platform admin binding,
+            and session are created. Any provisioning failure rolls the
+            token burn back — the token stays usable.
+    BootstrapProvisioned:
+      type: object
+      required: [workspace, project, binding, report]
+      properties:
+        workspace: { type: string, enum: [created, adopted, skipped] }
+        project: { type: string, enum: [created, adopted, skipped] }
+        binding: { type: string, enum: [created, exists, skipped] }
+        report:
+          type: array
+          items: { type: string }
+          description: Human-readable summary lines for the CLI to print.
     SessionCreated:
       type: object
       required: [accessToken, refreshToken, tokenType, expiresAt, principal]
@@ -1956,6 +2153,10 @@ components:
         tokenType: { type: string, const: Bearer }
         expiresAt: { type: string, format: date-time }
         principal: { $ref: "#/components/schemas/Principal" }
+        provisioned:
+          allOf:
+            - $ref: "#/components/schemas/BootstrapProvisioned"
+          description: Present only on the bootstrap-session response.
     Principal:
       type: object
       required: [type, id]
@@ -2894,3 +3095,32 @@ components:
         name: { type: string }
         status: { type: string, enum: [registered, connected, unreachable, retired] }
         lastSeen: { type: [string, "null"], format: date-time, description: Last agent sighting; null until first contact. }
+    ClusterDetail:
+      type: object
+      required: [id, name, status, labels, lastSeen, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string, enum: [registered, connected, unreachable, retired] }
+        labels: { type: object, additionalProperties: true }
+        lastSeen: { type: [string, "null"], format: date-time, description: Last agent sighting; null until first contact. }
+        createdAt: { type: string, format: date-time }
+    ClusterBootstrapToken:
+      type: object
+      required: [bootstrapToken, expiresAt]
+      properties:
+        bootstrapToken: { type: string, description: One-time wfp_abt_ token; returned only once, on rotation. }
+        expiresAt: { type: string, format: date-time }
+    IdentityMapping:
+      type: object
+      required: [k8sPrincipal, principalId, createdAt]
+      properties:
+        k8sPrincipal: { type: string, description: Kubernetes principal (e.g. a user or service-account name). }
+        principalId: { type: [string, "null"], format: uuid, description: Mapped Core user id. }
+        createdAt: { type: string, format: date-time }
+    IdentityMappingCreate:
+      type: object
+      required: [k8sPrincipal, principalId]
+      properties:
+        k8sPrincipal: { type: string, maxLength: 255 }
+        principalId: { type: string, format: uuid, description: Must be an active iam.users row (not a service account). }

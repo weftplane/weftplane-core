@@ -517,6 +517,252 @@ func (s *Store) BootstrapSession(ctx context.Context, tokenHash []byte, client s
 	return u, sess, tx.Commit(ctx)
 }
 
+// BootstrapProvision is the provisioning outcome of one bootstrap run:
+// workspace/project are "created" or "adopted"; binding is "created" or
+// "exists"; all three are "skipped" when provision=false. Audits carries
+// the write-ahead rows the handler completes after the transaction
+// commits (nil on a skipped run).
+type BootstrapProvision struct {
+	Workspace string        `json:"workspace"`
+	Project   string        `json:"project"`
+	Binding   string        `json:"binding"`
+	Report    []string      `json:"report"`
+	Audits    []*AuditEntry `json:"-"`
+}
+
+// BootstrapSessionProvisioned is §7.5 with first-run provisioning in one
+// transaction: burn the one-time token, upsert the bootstrap admin, ensure
+// the platform admin binding, adopt-or-create workspace "default",
+// adopt-or-create project "default", grant workspace-scope admin to the
+// bootstrap user, append write-ahead audit rows for each creation, and
+// open the session. Any failure rolls back the burn, so a crashed first
+// run can retry with the same token.
+func (s *Store) BootstrapSessionProvisioned(ctx context.Context, tokenHash []byte, client string, device *string, refreshHash []byte, refreshTTL time.Duration, requestID string) (User, Session, BootstrapProvision, error) {
+	prov := BootstrapProvision{Report: []string{}}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	defer tx.Rollback(ctx)
+
+	tag, err := tx.Exec(ctx, `
+		update iam.bootstrap_tokens set used_at = now()
+		 where token_hash = $1 and used_at is null and expires_at > now()`,
+		tokenHash)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	if tag.RowsAffected() == 0 {
+		return User{}, Session{}, prov, ErrUnknownToken
+	}
+	prov.Report = append(prov.Report, "bootstrap token burned")
+
+	var u User
+	err = tx.QueryRow(ctx, `
+		insert into iam.users (id, issuer, subject, last_login_at)
+		values ($1::uuid, $2, $3, now())
+		on conflict (issuer, subject) do update set last_login_at = now()
+		returning id::text, issuer, subject, email, display_name, status`,
+		UUIDv7(), bootstrapIssuer, bootstrapSubject,
+	).Scan(&u.ID, &u.Issuer, &u.Subject, &u.Email, &u.DisplayName, &u.Status)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+
+	// Idempotent platform grant (§7.5.3): exactly one platform-admin binding
+	// per bootstrap user.
+	if _, err := tx.Exec(ctx, `
+		insert into iam.role_bindings (id, scope, role_name, subject_type, subject_id, created_by)
+		select $1::uuid, 'platform', 'admin', 'user', $2::uuid, $2::uuid
+		 where not exists (
+		   select 1 from iam.role_bindings
+		    where scope = 'platform' and subject_type = 'user'
+		      and subject_id = $2::uuid and role_name = 'admin')`,
+		UUIDv7(), u.ID); err != nil {
+		return User{}, Session{}, prov, err
+	}
+	prov.Report = append(prov.Report, "platform admin binding ensured")
+
+	wsID, wsStatus, err := provisionWorkspaceTx(ctx, tx)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	prov.Workspace = wsStatus
+	prov.Report = append(prov.Report, "workspace default "+wsStatus)
+	if wsStatus == "created" {
+		a := &AuditEntry{
+			ActorType: "user", ActorID: u.ID, RequestID: requestID,
+			WorkspaceID: wsID, Action: "workspace.create",
+			ResourceType: "workspace", ResourceID: wsID,
+			Payload: mustJSON(map[string]any{"name": "default"}),
+		}
+		if err := AppendTx(ctx, tx, a); err != nil {
+			return User{}, Session{}, prov, err
+		}
+		prov.Audits = append(prov.Audits, a)
+	}
+
+	projID, namespace, projStatus, err := provisionProjectTx(ctx, tx, wsID)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	prov.Project = projStatus
+	prov.Report = append(prov.Report, "project default "+projStatus)
+	if projStatus == "created" {
+		a := &AuditEntry{
+			ActorType: "user", ActorID: u.ID, RequestID: requestID,
+			WorkspaceID: wsID, Action: "project.create",
+			ResourceType: "project", ResourceID: projID,
+			Payload: mustJSON(map[string]any{"name": "default", "namespace": namespace}),
+		}
+		if err := AppendTx(ctx, tx, a); err != nil {
+			return User{}, Session{}, prov, err
+		}
+		prov.Audits = append(prov.Audits, a)
+	}
+
+	bindingID, bindStatus, err := provisionWorkspaceAdminBindingTx(ctx, tx, wsID, u.ID)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	prov.Binding = bindStatus
+	if bindStatus == "created" {
+		prov.Report = append(prov.Report, "workspace admin binding created")
+		a := &AuditEntry{
+			ActorType: "user", ActorID: u.ID, RequestID: requestID,
+			WorkspaceID: wsID, Action: "binding.create",
+			ResourceType: "role_binding", ResourceID: bindingID,
+			Payload: mustJSON(map[string]any{
+				"scope":   "workspace",
+				"role":    map[string]any{"name": "admin"},
+				"subject": map[string]any{"type": "user", "id": u.ID},
+			}),
+		}
+		if err := AppendTx(ctx, tx, a); err != nil {
+			return User{}, Session{}, prov, err
+		}
+		prov.Audits = append(prov.Audits, a)
+	} else {
+		prov.Report = append(prov.Report, "workspace admin binding already present")
+	}
+
+	if err := BumpRBACVersionTx(ctx, tx); err != nil {
+		return User{}, Session{}, prov, err
+	}
+
+	var sess Session
+	err = tx.QueryRow(ctx, `
+		insert into iam.sessions (id, user_id, client, device_label, groups, token_family_id, refresh_token_hash, expires_at)
+		values ($1::uuid, $2::uuid, $3, $4, '{}'::uuid[], $5::uuid, $6, now() + make_interval(secs => $7))
+		returning id::text, user_id::text, token_family_id::text, client, device_label, expires_at`,
+		UUIDv7(), u.ID, client, device, UUIDv7(), refreshHash, refreshTTL.Seconds(),
+	).Scan(&sess.ID, &sess.UserID, &sess.FamilyID, &sess.Client, &sess.Device, &sess.ExpiresAt)
+	if err != nil {
+		return User{}, Session{}, prov, err
+	}
+	prov.Report = append(prov.Report, "session opened")
+	return u, sess, prov, tx.Commit(ctx)
+}
+
+// provisionWorkspaceTx adopts-or-creates the bootstrap workspace. A
+// soft-deleted "default" is revived: bootstrap must land on a live
+// workspace, and the alternative (leaving it deleted) would strand the
+// project below it.
+func provisionWorkspaceTx(ctx context.Context, tx pgx.Tx) (id, status string, err error) {
+	tag, err := tx.Exec(ctx, `
+		insert into iam.workspaces (id, name, display_name, quota, settings)
+		values ($1::uuid, 'default', 'Default', '{}', '{}')
+		on conflict (name) do nothing`, UUIDv7())
+	if err != nil {
+		return "", "", err
+	}
+	created := tag.RowsAffected() > 0
+	if !created {
+		if _, err := tx.Exec(ctx, `
+			update iam.workspaces set status = 'active', deleted_at = null, updated_at = now()
+			 where name = 'default' and deleted_at is not null`); err != nil {
+			return "", "", err
+		}
+	}
+	if err := tx.QueryRow(ctx,
+		`select id::text from iam.workspaces where name = 'default'`).Scan(&id); err != nil {
+		return "", "", err
+	}
+	if created {
+		return id, "created", nil
+	}
+	return id, "adopted", nil
+}
+
+// provisionProjectTx adopts-or-creates project "default" in the workspace.
+// The namespace is the deterministic §4.1 mint, so a same-name recreate
+// resolves to the same row; a soft-deleted row is revived for the same
+// reason as the workspace.
+func provisionProjectTx(ctx context.Context, tx pgx.Tx, workspaceID string) (id, namespace, status string, err error) {
+	var wsName string
+	if err := tx.QueryRow(ctx,
+		`select name from iam.workspaces where id = $1::uuid`, workspaceID).Scan(&wsName); err != nil {
+		return "", "", "", err
+	}
+	namespace = ProjectNamespace(wsName, "default")
+	tag, err := tx.Exec(ctx, `
+		insert into iam.projects (id, workspace_id, name, namespace)
+		values ($1::uuid, $2::uuid, 'default', $3)
+		on conflict do nothing`, UUIDv7(), workspaceID, namespace)
+	if err != nil {
+		return "", "", "", err
+	}
+	created := tag.RowsAffected() > 0
+	if !created {
+		if _, err := tx.Exec(ctx, `
+			update iam.projects set status = 'active', deleted_at = null
+			 where workspace_id = $1::uuid and name = 'default' and deleted_at is not null`,
+			workspaceID); err != nil {
+			return "", "", "", err
+		}
+	}
+	if err := tx.QueryRow(ctx, `
+		select id::text, namespace from iam.projects
+		 where workspace_id = $1::uuid and name = 'default'`, workspaceID).Scan(&id, &namespace); err != nil {
+		return "", "", "", err
+	}
+	if created {
+		return id, namespace, "created", nil
+	}
+	return id, namespace, "adopted", nil
+}
+
+// provisionWorkspaceAdminBindingTx grants workspace-scope admin to the
+// bootstrap user, skipping an identical binding (the §5.2 idempotent
+// grant). The insert's RETURNING yields no row when the NOT-EXISTS guard
+// suppresses it, which is how "exists" is distinguished without a second
+// probe in the common case.
+func provisionWorkspaceAdminBindingTx(ctx context.Context, tx pgx.Tx, workspaceID, userID string) (id, status string, err error) {
+	err = tx.QueryRow(ctx, `
+		insert into iam.role_bindings
+		  (id, workspace_id, scope, role_name, subject_type, subject_id, created_by)
+		select $1::uuid, $2::uuid, 'workspace', 'admin', 'user', $3::uuid, $3::uuid
+		 where not exists (
+		   select 1 from iam.role_bindings
+		    where scope = 'workspace' and workspace_id = $2::uuid
+		      and role_name = 'admin' and subject_type = 'user' and subject_id = $3::uuid)
+		returning id::text`, UUIDv7(), workspaceID, userID).Scan(&id)
+	if err == nil {
+		return id, "created", nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", "", err
+	}
+	if err := tx.QueryRow(ctx, `
+		select id::text from iam.role_bindings
+		 where scope = 'workspace' and workspace_id = $1::uuid
+		   and role_name = 'admin' and subject_type = 'user' and subject_id = $2::uuid`,
+		workspaceID, userID).Scan(&id); err != nil {
+		return "", "", err
+	}
+	return id, "exists", nil
+}
+
 // SyncGroups syncs the user's OIDC claim groups (§6.1 step 2): upserts
 // groups (source oidc, external_id = claim name), replaces the user's
 // oidc-group memberships with the claim set, and returns the claim groups'
