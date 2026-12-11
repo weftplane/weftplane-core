@@ -253,3 +253,72 @@ func TestPGIdentityMappingDenyRowConflict(t *testing.T) {
 		t.Errorf("upsert over deny row = %v, want ErrIdentityMappingConflict", err)
 	}
 }
+
+// TestPGIdentityMappingLockSerialization is a concurrency smoke test for the
+// delete advisory lock: a delete blocks while another connection holds the
+// principal's pg_advisory_xact_lock, then completes once released — deletes
+// and upserts serialize on the same lock.
+func TestPGIdentityMappingLockSerialization(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	cluster := uniqueName("lockmap")
+	if _, err := st.RegisterCluster(ctx, cluster, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	alice, err := st.UpsertUser(ctx, "https://lockmap.example", "alice-"+UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("user: %v", err)
+	}
+	principal := "system:serviceaccount:default:lock-" + UUIDv7()
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, principal, alice.ID, alice.ID,
+		&AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}); err != nil {
+		t.Fatalf("seed mapping: %v", err)
+	}
+
+	// Hold the principal's advisory lock on a second pooled connection.
+	conn, err := st.Pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		conn.Release()
+		t.Fatalf("begin: %v", err)
+	}
+	if _, err := tx.Exec(ctx, `select pg_advisory_xact_lock(hashtext($1))`, principal); err != nil {
+		_ = tx.Rollback(ctx)
+		conn.Release()
+		t.Fatalf("hold lock: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.DeleteIdentityMapping(context.Background(), cluster, principal,
+			&AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		_ = tx.Rollback(ctx)
+		conn.Release()
+		t.Fatalf("delete did not block on the advisory lock: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		conn.Release()
+		t.Fatalf("release lock: %v", err)
+	}
+	conn.Release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("delete after release: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("delete still blocked after the lock was released")
+	}
+	if rows, err := st.ListIdentityMappings(ctx, cluster); err != nil || len(rows) != 0 {
+		t.Errorf("rows after serialized delete = %+v %v, want none", rows, err)
+	}
+}

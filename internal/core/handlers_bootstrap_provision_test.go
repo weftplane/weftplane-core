@@ -210,6 +210,57 @@ func TestBootstrapSessionProvisionFalse(t *testing.T) {
 	}
 }
 
+// TestBootstrapSessionProvisionFalseSettlesGrantAudit proves the legacy
+// path's binding.create write-ahead row is settled to success by the handler
+// after the transaction commits (not left pending).
+func TestBootstrapSessionProvisionFalseSettlesGrantAudit(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+	ctx := context.Background()
+
+	// Drop the singleton platform grant so this login creates a fresh one.
+	if _, err := f.st.Pool.Exec(ctx, `
+		delete from iam.role_bindings
+		 where scope = 'platform' and subject_type = 'user' and role_name = 'admin'
+		   and subject_id in (select id from iam.users where issuer = $1 and subject = $2)`,
+		"https://bootstrap.weftplane.internal", "bootstrap-admin"); err != nil {
+		t.Fatalf("clear platform grant: %v", err)
+	}
+	t.Cleanup(func() {
+		// Restore the singleton grant if the login below failed to create it.
+		_, _ = f.st.Pool.Exec(context.Background(), `
+			insert into iam.role_bindings (id, scope, role_name, subject_type, subject_id, created_by)
+			select $1::uuid, 'platform', 'admin', 'user', u.id, u.id
+			  from iam.users u
+			 where u.issuer = $2 and u.subject = $3
+			   and not exists (
+			     select 1 from iam.role_bindings b
+			      where b.scope = 'platform' and b.subject_type = 'user'
+			        and b.subject_id = u.id and b.role_name = 'admin')`,
+			store.UUIDv7(), "https://bootstrap.weftplane.internal", "bootstrap-admin")
+	})
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli","provision":false}`, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	reqID := w.Header().Get("X-Request-Id")
+	var audited, failed int
+	if err := f.st.Pool.QueryRow(ctx, `
+		select count(*), count(*) filter (where outcome <> 'success')
+		  from events.audit_log
+		 where request_id = $1 and action = 'binding.create'`, reqID).Scan(&audited, &failed); err != nil || audited != 1 || failed != 0 {
+		t.Errorf("binding.create audits = %d (%d not success, err %v), want 1/0", audited, failed, err)
+	}
+}
+
 // TestBootstrapSessionDisabledUser403 proves a disabled bootstrap account is
 // refused with 403 and the token burn rolls back (the token stays usable).
 func TestBootstrapSessionDisabledUser403(t *testing.T) {

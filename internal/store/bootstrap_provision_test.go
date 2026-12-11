@@ -357,6 +357,20 @@ func TestPGBootstrapSessionNoProvisionAuditsGrant(t *testing.T) {
 		bootstrapIssuer, bootstrapSubject); err != nil {
 		t.Fatalf("clear platform grant: %v", err)
 	}
+	// A mid-test failure must not leave the shared container without the
+	// singleton grant: restore it unless the bootstrap below recreated one.
+	t.Cleanup(func() {
+		_, _ = st.Pool.Exec(context.Background(), `
+			insert into iam.role_bindings (id, scope, role_name, subject_type, subject_id, created_by)
+			select $1::uuid, 'platform', 'admin', 'user', u.id, u.id
+			  from iam.users u
+			 where u.issuer = $2 and u.subject = $3
+			   and not exists (
+			     select 1 from iam.role_bindings b
+			      where b.scope = 'platform' and b.subject_type = 'user'
+			        and b.subject_id = u.id and b.role_name = 'admin')`,
+			UUIDv7(), bootstrapIssuer, bootstrapSubject)
+	})
 
 	hash := tokenHash("boot-audit-" + UUIDv7())
 	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
