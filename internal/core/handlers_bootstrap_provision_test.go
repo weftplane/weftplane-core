@@ -1,0 +1,202 @@
+package core
+
+// §7.5 first-run provisioning at the HTTP boundary: the bootstrap session
+// response carries the provisioning outcome, provision=false keeps the
+// legacy shape, and adopt-on-rerun is idempotent. The global "default"
+// workspace makes these tests order-sensitive unless reset first.
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/weftplane/weftplane-core/internal/auth"
+	"github.com/weftplane/weftplane-core/internal/store"
+)
+
+// resetDefaultWS removes the global default workspace and its children so
+// each provisioning test starts from a known-empty state.
+func resetDefaultWS(t *testing.T, st *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	stmts := []string{
+		`delete from iam.role_bindings
+		  where workspace_id in (select id from iam.workspaces where name = 'default')`,
+		`delete from iam.projects
+		  where workspace_id in (select id from iam.workspaces where name = 'default')`,
+		`delete from iam.workspaces where name = 'default'`,
+	}
+	for _, q := range stmts {
+		if _, err := st.Pool.Exec(ctx, q); err != nil {
+			t.Fatalf("reset default workspace: %v", err)
+		}
+	}
+}
+
+// stageBootstrapToken stages a fresh single-use bootstrap token and returns
+// its plaintext.
+func stageBootstrapToken(t *testing.T, st *store.Store, ttl time.Duration) string {
+	t.Helper()
+	tok := BootstrapPrefix + strings.ReplaceAll(store.UUIDv7(), "-", "")
+	if _, _, err := st.CreateBootstrapToken(context.Background(), auth.TokenHash(tok), ttl); err != nil {
+		t.Fatalf("stage bootstrap token: %v", err)
+	}
+	return tok
+}
+
+func TestBootstrapSessionProvisionsDefault(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli"}`, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	m := iamJSON(t, w)
+	prov, ok := m["provisioned"].(map[string]any)
+	if !ok {
+		t.Fatalf("provisioned missing: %s", w.Body.String())
+	}
+	if prov["workspace"] != "created" || prov["project"] != "created" || prov["binding"] != "created" {
+		t.Errorf("provisioned = %v, want created/created/created", prov)
+	}
+	if report, ok := prov["report"].([]any); !ok || len(report) == 0 {
+		t.Errorf("report = %v, want a non-empty array", prov["report"])
+	}
+
+	principal, _ := m["principal"].(map[string]any)
+	uid, _ := principal["id"].(string)
+	if uid == "" {
+		t.Fatalf("principal id missing: %s", w.Body.String())
+	}
+
+	var wsID string
+	if err := f.st.Pool.QueryRow(context.Background(),
+		`select id::text from iam.workspaces where name = 'default' and status = 'active'`).Scan(&wsID); err != nil {
+		t.Fatalf("default workspace: %v", err)
+	}
+	var n int
+	if err := f.st.Pool.QueryRow(context.Background(),
+		`select count(*) from iam.projects where workspace_id = $1::uuid and name = 'default'`, wsID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("default project = %d (err %v)", n, err)
+	}
+	if err := f.st.Pool.QueryRow(context.Background(),
+		`select count(*) from iam.role_bindings
+		  where scope = 'workspace' and workspace_id = $1::uuid
+		    and role_name = 'admin' and subject_type = 'user' and subject_id = $2::uuid`,
+		wsID, uid).Scan(&n); err != nil || n != 1 {
+		t.Errorf("workspace admin binding = %d (err %v)", n, err)
+	}
+}
+
+func TestBootstrapSessionAdoptsOnRerun(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+	ctx := context.Background()
+
+	ws, err := f.st.CreateWorkspace(ctx, "default", "Default", "user", store.UUIDv7(), "req-seed", nil, nil,
+		&store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()})
+	if err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	if _, err := f.st.CreateProject(ctx, ws.ID, ws.Name, "default",
+		&store.AuditEntry{ActorType: "user", ActorID: store.UUIDv7()}); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli"}`, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	prov, _ := iamJSON(t, w)["provisioned"].(map[string]any)
+	if prov["workspace"] != "adopted" || prov["project"] != "adopted" || prov["binding"] != "created" {
+		t.Errorf("first run = %v, want adopted/adopted/created", prov)
+	}
+
+	// A second fresh token finds every row present.
+	tok2 := stageBootstrapToken(t, f.st, time.Hour)
+	w = iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok2+`","client":"cli"}`, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("second bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	prov2, _ := iamJSON(t, w)["provisioned"].(map[string]any)
+	if prov2["workspace"] != "adopted" || prov2["project"] != "adopted" || prov2["binding"] != "exists" {
+		t.Errorf("rerun = %v, want adopted/adopted/exists", prov2)
+	}
+	var n int
+	if err := f.st.Pool.QueryRow(ctx,
+		`select count(*) from iam.role_bindings
+		  where scope = 'workspace' and workspace_id = $1::uuid
+		    and role_name = 'admin' and subject_type = 'user'`, ws.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("workspace admin bindings = %d (err %v), want exactly 1", n, err)
+	}
+}
+
+func TestBootstrapSessionProvisionFalse(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli","provision":false}`, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	prov, _ := iamJSON(t, w)["provisioned"].(map[string]any)
+	if prov["workspace"] != "skipped" || prov["project"] != "skipped" || prov["binding"] != "skipped" {
+		t.Errorf("provision=false = %v, want all skipped", prov)
+	}
+	var n int
+	if err := f.st.Pool.QueryRow(context.Background(),
+		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("default workspace = %d (err %v), want absent", n, err)
+	}
+}
+
+func TestBootstrapSessionBurnedAndExpired401(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	resetDefaultWS(t, f.st)
+	ts, err := NewSignerForTest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s.signer = ts.signer
+
+	tok := stageBootstrapToken(t, f.st, time.Hour)
+	if w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli"}`, ""); w.Code != http.StatusCreated {
+		t.Fatalf("first bootstrap: %d %s", w.Code, w.Body.String())
+	}
+	if w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+tok+`","client":"cli"}`, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("reused token = %d, want 401", w.Code)
+	}
+
+	expired := stageBootstrapToken(t, f.st, -time.Minute)
+	if w := iamDo(f, t, http.MethodPost, "/v1/auth/bootstrap/session",
+		`{"token":"`+expired+`","client":"cli"}`, ""); w.Code != http.StatusUnauthorized {
+		t.Errorf("expired token = %d, want 401", w.Code)
+	}
+}

@@ -1,0 +1,225 @@
+package store
+
+// §7.5 first-run provisioning: the burn, the bootstrap admin, workspace
+// "default", project "default", and the workspace admin binding commit in
+// one transaction — any failure rolls the burn back so the token survives
+// a crashed first run.
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+// resetDefaultWorkspace removes the global "default" workspace and
+// everything hanging off it so provisioning tests are order-independent
+// (the shared container makes "default" a package-wide singleton). The
+// bootstrap user and its platform binding are deliberately left alone —
+// they are idempotent and not part of the workspace fixture.
+func resetDefaultWorkspace(t *testing.T, st *Store) {
+	t.Helper()
+	ctx := context.Background()
+	stmts := []string{
+		`delete from iam.role_bindings
+		  where workspace_id in (select id from iam.workspaces where name = 'default')`,
+		`delete from iam.projects
+		  where workspace_id in (select id from iam.workspaces where name = 'default')`,
+		`delete from iam.workspaces where name = 'default'`,
+	}
+	for _, q := range stmts {
+		if _, err := st.Pool.Exec(ctx, q); err != nil {
+			t.Fatalf("reset default workspace: %v", err)
+		}
+	}
+}
+
+func TestPGBootstrapSessionProvisioned(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	resetDefaultWorkspace(t, st)
+
+	hash := tokenHash("boot-prov-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	reqID := "req-" + UUIDv7()
+	u, sess, prov, err := st.BootstrapSessionProvisioned(ctx, hash, "cli", nil, tokenHash("brt-"+UUIDv7()), time.Hour, reqID)
+	if err != nil {
+		t.Fatalf("provisioned bootstrap: %v", err)
+	}
+	if sess.UserID != u.ID {
+		t.Errorf("session user = %s, want %s", sess.UserID, u.ID)
+	}
+	if prov.Workspace != "created" || prov.Project != "created" || prov.Binding != "created" {
+		t.Errorf("statuses = %+v, want created/created/created", prov)
+	}
+	if len(prov.Report) == 0 {
+		t.Errorf("empty report")
+	}
+	if len(prov.Audits) != 3 {
+		t.Fatalf("audits = %d, want 3 (workspace.create, project.create, binding.create)", len(prov.Audits))
+	}
+	for _, a := range prov.Audits {
+		if a.ID == "" {
+			t.Errorf("audit %q has no assigned id", a.Action)
+		}
+	}
+
+	// The workspace and project exist with the deterministic namespace.
+	var wsID, wsName string
+	if err := st.Pool.QueryRow(ctx,
+		`select id::text, name from iam.workspaces where name = 'default'`).Scan(&wsID, &wsName); err != nil {
+		t.Fatalf("default workspace: %v", err)
+	}
+	if wsName != "default" {
+		t.Errorf("workspace name = %q", wsName)
+	}
+	var projNamespace string
+	if err := st.Pool.QueryRow(ctx,
+		`select namespace from iam.projects where workspace_id = $1::uuid and name = 'default'`, wsID).
+		Scan(&projNamespace); err != nil {
+		t.Fatalf("default project: %v", err)
+	}
+	if want := ProjectNamespace("default", "default"); projNamespace != want {
+		t.Errorf("namespace = %q, want %q", projNamespace, want)
+	}
+
+	// Exactly one workspace admin binding and one platform admin binding.
+	var n int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.role_bindings
+		  where scope = 'workspace' and workspace_id = $1::uuid
+		    and role_name = 'admin' and subject_type = 'user' and subject_id = $2::uuid`,
+		wsID, u.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("workspace admin bindings = %d (err %v)", n, err)
+	}
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.role_bindings
+		  where scope = 'platform' and role_name = 'admin' and subject_type = 'user' and subject_id = $1::uuid`,
+		u.ID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("platform admin bindings = %d (err %v)", n, err)
+	}
+
+	// The three write-ahead rows landed under the handler's request id.
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from events.audit_log
+		  where request_id = $1 and action in ('workspace.create','project.create','binding.create')`,
+		reqID).Scan(&n); err != nil || n != 3 {
+		t.Errorf("audit rows = %d (err %v), want 3", n, err)
+	}
+
+	// A second run with a fresh token adopts the existing rows and skips
+	// duplicate audit writes.
+	hash2 := tokenHash("boot-prov2-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash2, time.Hour); err != nil {
+		t.Fatalf("create token 2: %v", err)
+	}
+	_, _, prov2, err := st.BootstrapSessionProvisioned(ctx, hash2, "cli", nil, tokenHash("brt2-"+UUIDv7()), time.Hour, "req-"+UUIDv7())
+	if err != nil {
+		t.Fatalf("adopting bootstrap: %v", err)
+	}
+	if prov2.Workspace != "adopted" || prov2.Project != "adopted" || prov2.Binding != "exists" {
+		t.Errorf("rerun statuses = %+v, want adopted/adopted/exists", prov2)
+	}
+	if len(prov2.Audits) != 0 {
+		t.Errorf("rerun audits = %d, want 0", len(prov2.Audits))
+	}
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("workspace rows = %d (err %v), want 1", n, err)
+	}
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.projects where workspace_id = $1::uuid and name = 'default'`, wsID).Scan(&n); err != nil || n != 1 {
+		t.Errorf("project rows = %d (err %v), want 1", n, err)
+	}
+
+	// Burned and expired tokens are the uniform unknown and provision
+	// nothing.
+	if _, _, _, err := st.BootstrapSessionProvisioned(ctx, hash2, "cli", nil, tokenHash("brt3-"+UUIDv7()), time.Hour, "req-"+UUIDv7()); !errors.Is(err, ErrUnknownToken) {
+		t.Errorf("reused token = %v, want ErrUnknownToken", err)
+	}
+	expired := tokenHash("boot-exp-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, expired, -time.Minute); err != nil {
+		t.Fatalf("create expired token: %v", err)
+	}
+	if _, _, _, err := st.BootstrapSessionProvisioned(ctx, expired, "cli", nil, tokenHash("brt4-"+UUIDv7()), time.Hour, "req-"+UUIDv7()); !errors.Is(err, ErrUnknownToken) {
+		t.Errorf("expired token = %v, want ErrUnknownToken", err)
+	}
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.bootstrap_tokens where token_hash = $1 and used_at is not null`,
+		expired).Scan(&n); err != nil || n != 0 {
+		t.Errorf("expired token burned (n=%d, err=%v)", n, err)
+	}
+}
+
+// TestPGBootstrapSessionProvisionedRollback forces a failure after the
+// burn (a duplicate refresh hash violates iam.sessions' unique constraint)
+// and proves the burn — and every provisioning write — rolled back, so
+// the same token still works on retry.
+func TestPGBootstrapSessionProvisionedRollback(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	resetDefaultWorkspace(t, st)
+
+	// Occupy a refresh hash with an unrelated session.
+	u, err := st.UpsertUser(ctx, "https://rollback.example", "rb-"+UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("upsert user: %v", err)
+	}
+	dupHash := tokenHash("dup-" + UUIDv7())
+	if _, err := st.CreateSession(ctx, u.ID, "cli", nil, nil, dupHash, time.Hour); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+
+	hash := tokenHash("boot-rb-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	_, _, _, err = st.BootstrapSessionProvisioned(ctx, hash, "cli", nil, dupHash, time.Hour, "req-"+UUIDv7())
+	assertUniqueViolation(t, err)
+
+	var used bool
+	if err := st.Pool.QueryRow(ctx,
+		`select used_at is not null from iam.bootstrap_tokens where token_hash = $1`, hash).Scan(&used); err != nil {
+		t.Fatalf("token state: %v", err)
+	}
+	if used {
+		t.Fatal("token was burned despite the rollback")
+	}
+	var n int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("default workspace survived the rollback: n=%d err=%v", n, err)
+	}
+
+	// The token remains usable: retry with a fresh refresh hash succeeds.
+	_, _, prov, err := st.BootstrapSessionProvisioned(ctx, hash, "cli", nil, tokenHash("ok-"+UUIDv7()), time.Hour, "req-"+UUIDv7())
+	if err != nil {
+		t.Fatalf("retry after rollback: %v", err)
+	}
+	if prov.Workspace != "created" || prov.Project != "created" || prov.Binding != "created" {
+		t.Errorf("retry statuses = %+v, want created/created/created", prov)
+	}
+}
+
+// TestPGBootstrapSessionNoProvision proves the opt-out path keeps the
+// pre-provisioning behavior: user + platform admin + session only.
+func TestPGBootstrapSessionNoProvision(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+	resetDefaultWorkspace(t, st)
+
+	hash := tokenHash("boot-skip-" + UUIDv7())
+	if _, _, err := st.CreateBootstrapToken(ctx, hash, time.Hour); err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	if _, _, err := st.BootstrapSession(ctx, hash, "cli", nil, tokenHash("skip-"+UUIDv7()), time.Hour); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	var n int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from iam.workspaces where name = 'default'`).Scan(&n); err != nil || n != 0 {
+		t.Errorf("default workspace = %d (err %v), want absent with provision=false semantics", n, err)
+	}
+}

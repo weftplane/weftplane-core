@@ -1,0 +1,181 @@
+package store
+
+// §6.6 cluster lifecycle + identity mappings: detail read, retire
+// (revoke unused tokens), token rotation, and the PA mapping surface.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestPGClusterDetailAndRevoke(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	name := uniqueName("detail")
+	hash := tokenHash("wfpag_" + UUIDv7())
+	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, json.RawMessage(`{"env":"prod"}`), hash, "wfpag_x", UUIDv7(), time.Hour)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	d, err := st.GetClusterDetailByName(ctx, name)
+	if err != nil {
+		t.Fatalf("detail: %v", err)
+	}
+	if d.ID != c.ID || d.Status != "registered" || d.LastSeenAt != nil || d.RevokedAt != nil {
+		t.Errorf("detail = %+v", d)
+	}
+	if string(d.Labels) != `{"env": "prod"}` && string(d.Labels) != `{"env":"prod"}` {
+		t.Errorf("labels = %s", d.Labels)
+	}
+	if _, err := st.GetClusterDetailByName(ctx, uniqueName("absent")); !errors.Is(err, ErrNotFound) {
+		t.Errorf("absent detail = %v, want ErrNotFound", err)
+	}
+
+	audit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	id, already, err := st.RevokeClusterByName(ctx, name, audit)
+	if err != nil || already {
+		t.Fatalf("revoke = %q already=%v err=%v", id, already, err)
+	}
+	if id != c.ID {
+		t.Errorf("revoke id = %q, want %q", id, c.ID)
+	}
+	if audit.ID == "" {
+		t.Errorf("revoke audit row was not appended")
+	}
+
+	d, err = st.GetClusterDetailByName(ctx, name)
+	if err != nil || d.Status != "retired" || d.RevokedAt == nil {
+		t.Errorf("retired detail = %+v, %v", d, err)
+	}
+	// The unused token is dead.
+	if _, err := st.BurnAgentBootstrapToken(ctx, hash); !errors.Is(err, ErrUnknownToken) {
+		t.Errorf("token after revoke = %v, want ErrUnknownToken", err)
+	}
+
+	// Idempotent: already retired is (already=true), no second audit row.
+	audit2 := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	_, already, err = st.RevokeClusterByName(ctx, name, audit2)
+	if err != nil || !already {
+		t.Errorf("second revoke = already=%v err=%v, want already=true", already, err)
+	}
+	if audit2.ID != "" {
+		t.Errorf("second revoke appended an audit row")
+	}
+
+	if _, _, err := st.RevokeClusterByName(ctx, uniqueName("absent"), &AuditEntry{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("absent revoke = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPGRotateClusterBootstrapToken(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	name := uniqueName("rotate")
+	oldHash := tokenHash("wfpag_" + UUIDv7())
+	c, err := st.RegisterClusterWithBootstrapToken(ctx, name, nil, oldHash, "wfpag_old", UUIDv7(), time.Hour)
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	newHash := tokenHash("wfpag_" + UUIDv7())
+	audit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	id, expiresAt, err := st.RotateClusterBootstrapToken(ctx, name, newHash, "wfpag_new", UUIDv7(), 30*24*time.Hour, audit)
+	if err != nil || id != c.ID {
+		t.Fatalf("rotate = %q %v, want %q", id, err, c.ID)
+	}
+	if audit.ID == "" {
+		t.Errorf("rotate audit row was not appended")
+	}
+	if until := time.Until(expiresAt); until < 29*24*time.Hour || until > 31*24*time.Hour {
+		t.Errorf("expiresAt = %v (in %v), want ~30d", expiresAt, until)
+	}
+
+	// Old credential dies exactly when the new one lands.
+	if _, err := st.BurnAgentBootstrapToken(ctx, oldHash); !errors.Is(err, ErrUnknownToken) {
+		t.Errorf("old token = %v, want ErrUnknownToken", err)
+	}
+	if got, err := st.BurnAgentBootstrapToken(ctx, newHash); err != nil || got != c.ID {
+		t.Errorf("new token burn = %q %v, want %q", got, err, c.ID)
+	}
+
+	// Missing and retired clusters have no token to rotate.
+	if _, _, err := st.RotateClusterBootstrapToken(ctx, uniqueName("absent"), tokenHash("x-"+UUIDv7()), "wfpag_x", UUIDv7(), time.Hour, &AuditEntry{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("absent rotate = %v, want ErrNotFound", err)
+	}
+	if _, _, err := st.RevokeClusterByName(ctx, name, &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if _, _, err := st.RotateClusterBootstrapToken(ctx, name, tokenHash("y-"+UUIDv7()), "wfpag_y", UUIDv7(), time.Hour, &AuditEntry{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("retired rotate = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPGIdentityMappings(t *testing.T) {
+	st := testStore(t)
+	ctx := context.Background()
+
+	cluster := uniqueName("idmap")
+	if _, err := st.RegisterCluster(ctx, cluster, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	alice, err := st.UpsertUser(ctx, "https://idmap.example", "alice-"+UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("user alice: %v", err)
+	}
+	bob, err := st.UpsertUser(ctx, "https://idmap.example", "bob-"+UUIDv7(), nil, nil)
+	if err != nil {
+		t.Fatalf("user bob: %v", err)
+	}
+
+	principal := "system:serviceaccount:default:demo"
+	audit := &AuditEntry{ActorType: "user", ActorID: UUIDv7(), RequestID: "req-" + UUIDv7()}
+	m, err := st.UpsertIdentityMapping(ctx, cluster, principal, alice.ID, UUIDv7(), audit)
+	if err != nil {
+		t.Fatalf("upsert: %v", err)
+	}
+	if m.K8sPrincipal != principal || m.PrincipalID == nil || *m.PrincipalID != alice.ID {
+		t.Errorf("mapping = %+v", m)
+	}
+	if audit.ID == "" {
+		t.Errorf("upsert audit row was not appended")
+	}
+
+	// Upsert overwrites the target user without a duplicate row.
+	m, err = st.UpsertIdentityMapping(ctx, cluster, principal, bob.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()})
+	if err != nil || m.PrincipalID == nil || *m.PrincipalID != bob.ID {
+		t.Errorf("overwrite = %+v %v", m, err)
+	}
+
+	rows, err := st.ListIdentityMappings(ctx, cluster)
+	if err != nil || len(rows) != 1 || rows[0].K8sPrincipal != principal {
+		t.Errorf("list = %+v %v", rows, err)
+	}
+
+	// Only an active iam.users row is mappable.
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, "nobody", UUIDv7(), UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrInvalidPrincipal) {
+		t.Errorf("unknown principal = %v, want ErrInvalidPrincipal", err)
+	}
+	if _, err := st.SetUserStatus(ctx, bob.ID, "disabled", &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); err != nil {
+		t.Fatalf("disable bob: %v", err)
+	}
+	if _, err := st.UpsertIdentityMapping(ctx, cluster, principal, bob.ID, UUIDv7(), &AuditEntry{ActorType: "user", ActorID: UUIDv7()}); !errors.Is(err, ErrInvalidPrincipal) {
+		t.Errorf("disabled principal = %v, want ErrInvalidPrincipal", err)
+	}
+
+	deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{ActorType: "user", ActorID: UUIDv7()})
+	if err != nil || !deleted {
+		t.Errorf("delete = %v %v, want true", deleted, err)
+	}
+	if deleted, err := st.DeleteIdentityMapping(ctx, cluster, principal, &AuditEntry{}); err != nil || deleted {
+		t.Errorf("second delete = %v %v, want false", deleted, err)
+	}
+	if rows, err := st.ListIdentityMappings(ctx, cluster); err != nil || len(rows) != 0 {
+		t.Errorf("list after delete = %+v %v", rows, err)
+	}
+}
