@@ -3,6 +3,23 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.7 (2026-12-12)
+
+whoami is authn-only, as designed.
+
+- `GET /v1/whoami` now requires only a resolved principal. The route
+  previously evaluated `workspace.read` against the platform target, so a
+  user holding only a workspace- or project-scope binding — or no binding
+  at all — got 403, even though the §5.4 matrix documents whoami as
+  authn-only and deliberately absent from the role matrix. This broke
+  `wftctl whoami` and the Console BFF's Lens gate for ordinary users.
+- The handler is unchanged: it still lists only the caller's own bindings.
+- Regression tests drive the full `Handler()` chain: a workspace-scope
+  viewer gets 200 with that binding, a binding-less user gets 200 with an
+  empty list, and an unauthenticated request gets 401.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.7`
+
 ## v1.0.5 (2026-12-10)
 
 §7.9 probe CA shape parity.
