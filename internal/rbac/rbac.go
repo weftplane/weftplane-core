@@ -96,9 +96,9 @@ var builtinAllows = map[string]map[Action]bool{
 		ActionAuditRead: true, ActionAuditVerify: true,
 	},
 	RoleAuthor: {
-		ActionWorkspaceRead:  true, ActionProjectRead: true,
-		ActionArtifactRead:   true, // composition resolves pieces via Core C2/C3
-		ActionSandboxesRead:  true, ActionSandboxesWrite: true,
+		ActionWorkspaceRead: true, ActionProjectRead: true,
+		ActionArtifactRead:  true, // composition resolves pieces via Core C2/C3
+		ActionSandboxesRead: true, ActionSandboxesWrite: true,
 	},
 }
 

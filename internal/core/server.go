@@ -271,7 +271,7 @@ func (s *Server) routes(mux routeRegistrar) {
 	mux.HandleFunc("POST /v1/auth/bootstrap/session", s.handleBootstrapSession)
 	mux.HandleFunc("GET /v1/auth/sessions", s.authenticated(s.handleSessionList))
 	mux.HandleFunc("DELETE /v1/auth/sessions/{sessionId}", s.authenticated(s.handleSessionRevoke))
-	mux.HandleFunc("GET /v1/whoami", s.require(rbac.ActionWorkspaceRead, platformTarget, s.handleWhoami))
+	mux.HandleFunc("GET /v1/whoami", s.authenticated(s.handleWhoami))
 	s.workspaceRoutes(mux)
 	s.releaseRoutes(mux)
 	s.artifactRoutes(mux)
