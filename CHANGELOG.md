@@ -18,8 +18,13 @@ Re-deploying a moved artifact pin replaces the release object.
   so an approval bound to the old bytes cannot cover it), then deletes and
   recreates the CR under the same logical name. The superseded pin still
   rides the Core-owned history annotation, so `Release.history` is the
-  timeline source across replacements. A failed create restores the prior
-  object on a best-effort basis.
+  timeline source across replacements. The delete is conditioned on the
+  fetched resourceVersion (a concurrent writer yields a conflict and a
+  bounded rebuild, never silently lost metadata), and the create waits for
+  the operator's cleanup finalizer to release the name (a create against a
+  terminating object is AlreadyExists). Caller labels and non-pin
+  annotations survive the swap; a failed create restores the prior object
+  on a best-effort basis.
 - A re-deploy that does not move the pin (runtime/values change) still
   updates the same CR in place, with the UPDATE pre-check.
 - Regression test asserts one CR per name, the new pin, the retained
