@@ -553,51 +553,89 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 			s.writeProblemKube(w, r, err)
 			return
 		}
-		// §5.2 rule 4 (bug 4): re-deploying an existing release name is a
-		// new revision of the same CR — never a duplicate CR, never a 500.
-		// The superseded pin is retained in the Core-owned history
-		// annotation; the spec change bumps metadata.generation and the
-		// operator's maintainRevisions carries Status.Revision (§5.6).
-		// A create cannot race a resourceVersion, so ErrCRConflict here is
-		// create-on-existing; if the CR vanished in between, the refetch
-		// surfaces it honestly.
+		// §5.2 rule 4: re-deploying an existing release name is a new
+		// revision, never a duplicate CR and never a 500. The superseded pin
+		// rides the Core-owned history annotation. A create cannot race a
+		// resourceVersion, so ErrCRConflict here is create-on-existing; if
+		// the CR vanished in between, the refetch surfaces it honestly.
 		existing, gerr := s.gateway.GetRelease(r.Context(), proj.Namespace, req.Name)
 		if gerr != nil {
 			s.completeAudit(r.Context(), audit, "failure", gerr)
 			s.writeProblemKube(w, r, gerr)
 			return
 		}
-		rel, err = s.upsertRelease(existing, req)
-		if err != nil {
-			s.completeAudit(r.Context(), audit, "failure", err)
-			if errors.Is(err, ErrHistoryBudgetExhausted) {
-				httpx.WriteProblem(w, r, httpx.Problem{
-					Type:   "history-budget-exhausted",
-					Title:  "Release history exceeds the CR annotation budget",
-					Status: http.StatusUnprocessableEntity,
-					Detail: "The release CR's annotations leave no room for the superseded pin; nothing was written. Shrink the release's annotations or retire it before re-deploying.",
-				})
+		pinMoved := existing.Spec.Artifact.Digest != req.Artifact.Digest ||
+			existing.Spec.Artifact.Repository != req.Artifact.Repository
+		if pinMoved {
+			// Operator §6.3 makes spec.artifact immutable: a pin move is a
+			// new AgentRelease object, not an in-place spec mutation. Replace
+			// the CR under the same logical name after the advisory pre-check
+			// (a deny must not cost the caller the existing release).
+			rel, err = s.replaceRelease(existing, req)
+			if err != nil {
+				s.completeAudit(r.Context(), audit, "failure", err)
+				if errors.Is(err, ErrHistoryBudgetExhausted) {
+					httpx.WriteProblem(w, r, httpx.Problem{
+						Type:   "history-budget-exhausted",
+						Title:  "Release history exceeds the CR annotation budget",
+						Status: http.StatusUnprocessableEntity,
+						Detail: "The release CR's annotations leave no room for the superseded pin; nothing was written. Shrink the release's annotations or retire it before re-deploying.",
+					})
+					return
+				}
+				internal(w, r)
 				return
 			}
-			internal(w, r)
-			return
-		}
-		// The upsert is a different admission: the webhook sees Operation
-		// UPDATE with the mutated object, not the create simulation above.
-		pc, ok = s.evalDeployPrecheck(w, r, cx, ws.Name, spoke.OperationUpdate, audit, rel, verification)
-		if !ok {
-			return
-		}
-		// C-4: a re-deploy that skipped the pre-check (gate
-		// unavailable) must not leave a parked decision's annotation
-		// standing — the stale decisionId would survive the supersede.
-		if !pc.parked && pc.decisionID == "" {
-			delete(rel.Annotations, kube.AnnDecisionID)
-		}
-		if err := s.gateway.UpdateRelease(r.Context(), rel); err != nil {
-			s.completeAudit(r.Context(), audit, "failure", err)
-			s.writeProblemKube(w, r, err)
-			return
+			pc, ok = s.evalDeployPrecheck(w, r, cx, ws.Name, spoke.OperationCreate, audit, rel, verification)
+			if !ok {
+				return
+			}
+			if err := s.gateway.DeleteRelease(r.Context(), proj.Namespace, req.Name); err != nil {
+				s.completeAudit(r.Context(), audit, "failure", err)
+				s.writeProblemKube(w, r, err)
+				return
+			}
+			if err := s.gateway.CreateRelease(r.Context(), rel); err != nil {
+				// The delete already happened: restore the old object so a
+				// failed replacement never leaves the release absent.
+				_ = s.gateway.CreateRelease(r.Context(), existing)
+				s.completeAudit(r.Context(), audit, "failure", err)
+				s.writeProblemKube(w, r, err)
+				return
+			}
+		} else {
+			rel, err = s.upsertRelease(existing, req)
+			if err != nil {
+				s.completeAudit(r.Context(), audit, "failure", err)
+				if errors.Is(err, ErrHistoryBudgetExhausted) {
+					httpx.WriteProblem(w, r, httpx.Problem{
+						Type:   "history-budget-exhausted",
+						Title:  "Release history exceeds the CR annotation budget",
+						Status: http.StatusUnprocessableEntity,
+						Detail: "The release CR's annotations leave no room for the superseded pin; nothing was written. Shrink the release's annotations or retire it before re-deploying.",
+					})
+					return
+				}
+				internal(w, r)
+				return
+			}
+			// The upsert is a different admission: the webhook sees Operation
+			// UPDATE with the mutated object, not the create simulation above.
+			pc, ok = s.evalDeployPrecheck(w, r, cx, ws.Name, spoke.OperationUpdate, audit, rel, verification)
+			if !ok {
+				return
+			}
+			// C-4: a re-deploy that skipped the pre-check (gate
+			// unavailable) must not leave a parked decision's annotation
+			// standing — the stale decisionId would survive the supersede.
+			if !pc.parked && pc.decisionID == "" {
+				delete(rel.Annotations, kube.AnnDecisionID)
+			}
+			if err := s.gateway.UpdateRelease(r.Context(), rel); err != nil {
+				s.completeAudit(r.Context(), audit, "failure", err)
+				s.writeProblemKube(w, r, err)
+				return
+			}
 		}
 	}
 	if pc.parked {
@@ -642,55 +680,10 @@ type artifactHistoryEntry struct {
 // resourceVersion) is preserved — the Update's optimistic-concurrency
 // precondition — and Status stays operator-owned (subresource).
 func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest) (*kube.AgentRelease, error) {
-	entry := artifactHistoryEntry{
-		Digest:     existing.Spec.Artifact.Digest,
-		Repository: existing.Spec.Artifact.Repository,
-		Version:    existing.Spec.Artifact.Version,
-		Type:       existing.Annotations[AnnArtifactType],
-		Name:       existing.Annotations[AnnArtifactName],
-		Revision:   existing.Status.Revision,
-		RecordedAt: time.Now().UTC().Format(timeRFC3339),
+	hist, err := buildHistory(existing, req)
+	if err != nil {
+		return nil, err
 	}
-	hist := []artifactHistoryEntry{}
-	if ann := existing.Annotations[AnnArtifactHistory]; ann != "" {
-		if err := json.Unmarshal([]byte(ann), &hist); err != nil {
-			return nil, fmt.Errorf("release history annotation: %w", err)
-		}
-	}
-	hist = append(hist, entry)
-	// The history annotation shares the CR's TOTAL metadata-annotation
-	// budget (k8s caps the sum across all annotation keys at 256KiB, not
-	// per key): digest/type/name and every other pin ride the same pool,
-	// so a history trimmed to the cap alone still bricks the
-	// optimistic-concurrency Update once the rest of the metadata grows.
-	// The history and decision-id KEYS ride that pool too — reserve them
-	// up front (the park path stamps the decision id after this Update).
-	// Trim the OLDEST entries until the marshaled history fits what the
-	// rest of the object leaves; a newest entry that cannot fit even alone
-	// refuses the deploy — nothing pruned, nothing written — instead of
-	// stranding the CR behind a permanent 500. The newest pins are the
-	// ones admission and the operator still act on.
-	others := len(AnnArtifactHistory) + len(kube.AnnDecisionID) +
-		len(kube.AnnDigest) + len(req.Artifact.Digest) +
-		len(AnnArtifactType) + len(req.Artifact.Type) +
-		len(AnnArtifactName) + len(req.Artifact.Name)
-	for k, v := range existing.Annotations {
-		switch k {
-		case AnnArtifactHistory, kube.AnnDigest, AnnArtifactType, AnnArtifactName:
-		default:
-			others += len(k) + len(v)
-		}
-	}
-	budget := maxHistoryAnnotationBytes - others - annotationBudgetOverhead - annotationBudgetMargin
-	raw := mustJSON(hist)
-	for len(raw) > budget && len(hist) > 1 {
-		hist = hist[1:]
-		raw = mustJSON(hist)
-	}
-	if len(raw) > budget {
-		return nil, ErrHistoryBudgetExhausted
-	}
-
 	if existing.Annotations == nil {
 		existing.Annotations = map[string]string{}
 	}
@@ -724,8 +717,110 @@ func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest) (
 	existing.Annotations[kube.AnnDigest] = req.Artifact.Digest
 	existing.Annotations[AnnArtifactType] = req.Artifact.Type
 	existing.Annotations[AnnArtifactName] = req.Artifact.Name
-	existing.Annotations[AnnArtifactHistory] = string(mustJSON(hist))
+	existing.Annotations[AnnArtifactHistory] = hist
 	return existing, nil
+}
+
+// buildHistory returns the marshaled history annotation with the superseded
+// pin appended. The history shares the CR's TOTAL metadata-annotation budget
+// (k8s caps the sum across all annotation keys at 256KiB, not per key):
+// digest/type/name and every other pin ride the same pool, so a history
+// trimmed to the cap alone still bricks the write once the rest of the
+// metadata grows. The history and decision-id KEYS ride that pool too —
+// reserve them up front (the park path stamps the decision id after this
+// write). Trim the OLDEST entries until the marshaled history fits what the
+// rest of the object leaves; a newest entry that cannot fit even alone
+// refuses the deploy — nothing pruned, nothing written — instead of
+// stranding the release behind a permanent 500.
+func buildHistory(existing *kube.AgentRelease, req deployRequest) (string, error) {
+	entry := artifactHistoryEntry{
+		Digest:     existing.Spec.Artifact.Digest,
+		Repository: existing.Spec.Artifact.Repository,
+		Version:    existing.Spec.Artifact.Version,
+		Type:       existing.Annotations[AnnArtifactType],
+		Name:       existing.Annotations[AnnArtifactName],
+		Revision:   existing.Status.Revision,
+		RecordedAt: time.Now().UTC().Format(timeRFC3339),
+	}
+	hist := []artifactHistoryEntry{}
+	if ann := existing.Annotations[AnnArtifactHistory]; ann != "" {
+		if err := json.Unmarshal([]byte(ann), &hist); err != nil {
+			return "", fmt.Errorf("release history annotation: %w", err)
+		}
+	}
+	hist = append(hist, entry)
+	others := len(AnnArtifactHistory) + len(kube.AnnDecisionID) +
+		len(kube.AnnDigest) + len(req.Artifact.Digest) +
+		len(AnnArtifactType) + len(req.Artifact.Type) +
+		len(AnnArtifactName) + len(req.Artifact.Name)
+	for k, v := range existing.Annotations {
+		switch k {
+		case AnnArtifactHistory, kube.AnnDigest, AnnArtifactType, AnnArtifactName:
+		default:
+			others += len(k) + len(v)
+		}
+	}
+	budget := maxHistoryAnnotationBytes - others - annotationBudgetOverhead - annotationBudgetMargin
+	raw := mustJSON(hist)
+	for len(raw) > budget && len(hist) > 1 {
+		hist = hist[1:]
+		raw = mustJSON(hist)
+	}
+	if len(raw) > budget {
+		return "", ErrHistoryBudgetExhausted
+	}
+	return string(raw), nil
+}
+
+// replaceRelease builds the fresh AgentRelease object that supersedes an
+// existing one when the artifact pin moves. The operator CRD makes
+// spec.artifact immutable (§6.3: changing the pin is a new release, never an
+// in-place mutation), so Core honors the same rule: a re-deploy with a new
+// pin replaces the CR object under the same logical release name, carrying
+// the Core-owned history annotation. The new object is a CREATE from
+// admission's point of view, so the require-approval verdict binds a fresh
+// generation (the old approval cannot cover different bytes).
+func (s *Server) replaceRelease(existing *kube.AgentRelease, req deployRequest) (*kube.AgentRelease, error) {
+	hist, err := buildHistory(existing, req)
+	if err != nil {
+		return nil, err
+	}
+	rel := &kube.AgentRelease{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: req.Name, Namespace: existing.Namespace,
+			Annotations: map[string]string{
+				kube.AnnDigest:     req.Artifact.Digest,
+				AnnArtifactType:    req.Artifact.Type,
+				AnnArtifactName:    req.Artifact.Name,
+				AnnArtifactHistory: hist,
+			},
+		},
+		Spec: kube.AgentReleaseSpec{
+			Artifact: kube.ArtifactRef{
+				Repository: req.Artifact.Repository,
+				Digest:     req.Artifact.Digest,
+				Version:    req.Artifact.Version,
+			},
+			Runtime: kube.RuntimeSpec{
+				Adapter:            req.Runtime.Adapter,
+				Replicas:           req.Target.Replicas,
+				Resources:          req.Runtime.Resources,
+				ImagePullSecrets:   req.Runtime.ImagePullSecrets,
+				ServiceAccountName: req.Runtime.ServiceAccountName,
+			},
+			Values: req.Values,
+		},
+	}
+	if rel.Spec.Runtime.Adapter == "" {
+		rel.Spec.Runtime.Adapter = "kagent"
+	}
+	if rel.Spec.Runtime.ServiceAccountName == "" {
+		rel.Spec.Runtime.ServiceAccountName = "default"
+	}
+	if req.Artifact.Type == "agent" {
+		rel.Spec.DefinitionRef = &kube.LocalObjectRef{Name: req.Artifact.Name}
+	}
+	return rel, nil
 }
 
 // applyMCPPins stamps the C-3 annotation set on an MCPArtifact: image
