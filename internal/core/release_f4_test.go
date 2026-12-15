@@ -518,6 +518,23 @@ func TestF4ReDeployReplacesMovedPin(t *testing.T) {
 		t.Fatalf("first deploy status %d: %s", w.Code, w.Body.String())
 	}
 
+	// Caller metadata set via PATCH must survive the replacement.
+	first, err := f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Labels == nil {
+		first.Labels = map[string]string{}
+	}
+	first.Labels["team"] = "sre"
+	if first.Annotations == nil {
+		first.Annotations = map[string]string{}
+	}
+	first.Annotations["example.com/owner"] = "alice"
+	if err := f.s.gateway.UpdateRelease(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+
 	// Second deploy with a caller-pinned digest (registry down → the §6.4
 	// defer): a different pin for the same release name.
 	f.s.registry = fakeRegistry(t, "down")
@@ -543,6 +560,9 @@ func TestF4ReDeployReplacesMovedPin(t *testing.T) {
 	want7 := fmt.Sprintf("sha256:%064d", 7)
 	if rel.Spec.Artifact.Digest != want9 || rel.Annotations[kube.AnnDigest] != want9 {
 		t.Errorf("re-deploy pin = %q/%q, want the new digest", rel.Spec.Artifact.Digest, rel.Annotations[kube.AnnDigest])
+	}
+	if rel.Labels["team"] != "sre" || rel.Annotations["example.com/owner"] != "alice" {
+		t.Errorf("caller metadata dropped by replacement: labels=%v annotations=%v", rel.Labels, rel.Annotations)
 	}
 	var hist []artifactHistoryEntry
 	if ann := rel.Annotations[AnnArtifactHistory]; ann == "" {
