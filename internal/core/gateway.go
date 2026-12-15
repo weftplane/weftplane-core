@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,6 +58,14 @@ const (
 // history to this number alone still bricks the Update once the rest of
 // the metadata grows.
 const maxHistoryAnnotationBytes = 256 * 1024
+
+const (
+	// releaseDrainTimeout bounds the wait for a deleted release's
+	// finalizer to release its name before a replacement is created.
+	releaseDrainTimeout = 30 * time.Second
+	// releaseDrainPoll is the re-check interval while draining.
+	releaseDrainPoll = 200 * time.Millisecond
+)
 
 // annotationBudgetOverhead reserves room for the metadata envelope the
 // byte count does not see (labels, finalizers, managed fields);
@@ -250,6 +259,23 @@ func (g *Gateway) DeleteRelease(ctx context.Context, namespace, name string) err
 	rel.TypeMeta = metav1.TypeMeta{APIVersion: agentsAPIVersion, Kind: "AgentRelease"}
 	rel.ObjectMeta = metav1.ObjectMeta{Namespace: namespace, Name: name}
 	if err := g.cl.Delete(ctx, rel); err != nil {
+		return mapGatewayErr(err)
+	}
+	return nil
+}
+
+// DeleteReleasePrecondition deletes only the object at the given
+// resourceVersion, so a concurrent write between the caller's read and the
+// delete surfaces as ErrCRConflict instead of being silently lost.
+func (g *Gateway) DeleteReleasePrecondition(ctx context.Context, namespace, name, resourceVersion string) error {
+	if g.cl == nil {
+		return ErrNoKube
+	}
+	rel := &kube.AgentRelease{}
+	rel.TypeMeta = metav1.TypeMeta{APIVersion: agentsAPIVersion, Kind: "AgentRelease"}
+	rel.ObjectMeta = metav1.ObjectMeta{Namespace: namespace, Name: name}
+	opts := &client.DeleteOptions{Preconditions: &metav1.Preconditions{ResourceVersion: &resourceVersion}}
+	if err := g.cl.Delete(ctx, rel, opts); err != nil {
 		return mapGatewayErr(err)
 	}
 	return nil

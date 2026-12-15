@@ -500,13 +500,14 @@ func TestF4EvalMirrorsCallerPinnedDigest(t *testing.T) {
 	}
 }
 
-// Bug 4 (§5.2 rule 4): re-deploying an existing release name is a new
-// revision of the SAME CR — never a 500, never a duplicate. The superseded
-// pin is retained in the Core-owned history annotation (rendered as
-// Release.history, the timeline source), the pin annotations
-// track the new artifact, and the eval simulates the UPDATE admission the
-// webhook will actually see.
-func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
+// Bug 4 (§5.2 rule 4 + operator §6.3): a re-deploy that moves the artifact
+// pin replaces the AgentRelease object — the CRD makes spec.artifact
+// immutable, so an in-place spec mutation is a 500. Replacement keeps one CR
+// per logical name, retains the superseded pin in the Core-owned history
+// annotation (rendered as Release.history, the timeline source), and the eval
+// simulates the CREATE admission the webhook will actually see (a fresh
+// generation, so an approval bound to the old bytes cannot cover it).
+func TestF4ReDeployReplacesMovedPin(t *testing.T) {
 	f := newF4Server(t)
 	g, last := captureEvalGate(t)
 	f.s.gate = g
@@ -516,8 +517,21 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("first deploy status %d: %s", w.Code, w.Body.String())
 	}
+
+	// Caller metadata set via PATCH must survive the replacement.
 	first, err := f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Labels == nil {
+		first.Labels = map[string]string{}
+	}
+	first.Labels["team"] = "sre"
+	if first.Annotations == nil {
+		first.Annotations = map[string]string{}
+	}
+	first.Annotations["example.com/owner"] = "alice"
+	if err := f.s.gateway.UpdateRelease(context.Background(), first); err != nil {
 		t.Fatal(err)
 	}
 
@@ -538,9 +552,6 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rel.UID != first.UID {
-		t.Error("re-deploy must update the same CR, not duplicate it")
-	}
 	items, err := f.s.gateway.ListReleases(context.Background(), f.proj.Namespace)
 	if err != nil || len(items) != 1 {
 		t.Fatalf("list after re-deploy: %v (%d items)", err, len(items))
@@ -549,6 +560,9 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 	want7 := fmt.Sprintf("sha256:%064d", 7)
 	if rel.Spec.Artifact.Digest != want9 || rel.Annotations[kube.AnnDigest] != want9 {
 		t.Errorf("re-deploy pin = %q/%q, want the new digest", rel.Spec.Artifact.Digest, rel.Annotations[kube.AnnDigest])
+	}
+	if rel.Labels["team"] != "sre" || rel.Annotations["example.com/owner"] != "alice" {
+		t.Errorf("caller metadata dropped by replacement: labels=%v annotations=%v", rel.Labels, rel.Annotations)
 	}
 	var hist []artifactHistoryEntry
 	if ann := rel.Annotations[AnnArtifactHistory]; ann == "" {
@@ -561,8 +575,8 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 		t.Errorf("history entry wrong: %+v", hist)
 	}
 
-	// The update eval is the admission the webhook will see: Operation
-	// UPDATE, the new digest on SpecDigest and the pin annotation, the
+	// The replacement eval is the admission the webhook will see: Operation
+	// CREATE, the new digest on SpecDigest and the pin annotation, the
 	// superseded pin already recorded in the object.
 	var req struct {
 		Operation  string          `json:"operation"`
@@ -573,11 +587,11 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 	if err := json.Unmarshal(body, &req); err != nil {
 		t.Fatal(err)
 	}
-	if req.Operation != "UPDATE" {
-		t.Errorf("upsert eval operation = %q, want UPDATE", req.Operation)
+	if req.Operation != "CREATE" {
+		t.Errorf("replacement eval operation = %q, want CREATE", req.Operation)
 	}
 	if req.SpecDigest != want9 {
-		t.Errorf("upsert eval specDigest = %q, want the new pin", req.SpecDigest)
+		t.Errorf("replacement eval specDigest = %q, want the new pin", req.SpecDigest)
 	}
 	var cr struct {
 		Metadata struct {
@@ -588,7 +602,7 @@ func TestF4ReDeployUpsertsNewRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cr.Metadata.Annotations[kube.AnnDigest] != want9 {
-		t.Errorf("upsert eval object pin = %q", cr.Metadata.Annotations[kube.AnnDigest])
+		t.Errorf("replacement eval object pin = %q", cr.Metadata.Annotations[kube.AnnDigest])
 	}
 
 	// The 201 renders the retained prior digest (the timeline source).
