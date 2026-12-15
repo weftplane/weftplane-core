@@ -3,6 +3,30 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.8 (2026-12-16)
+
+Re-deploying a moved artifact pin replaces the release object.
+
+- Re-deploying an existing release name with a different digest or
+  repository previously mutated `spec.artifact` in place. The operator CRD
+  declares that field immutable (§6.3: changing the pin is a new release,
+  never an in-place mutation), so the write failed admission with a 500 and
+  the release could not be rolled forward or back under the same name.
+- Core now honors the same rule: when the pin moves, it builds the
+  superseding `AgentRelease`, runs the advisory pre-check as a CREATE (the
+  admission operation the webhook will actually see — a fresh generation,
+  so an approval bound to the old bytes cannot cover it), then deletes and
+  recreates the CR under the same logical name. The superseded pin still
+  rides the Core-owned history annotation, so `Release.history` is the
+  timeline source across replacements. A failed create restores the prior
+  object on a best-effort basis.
+- A re-deploy that does not move the pin (runtime/values change) still
+  updates the same CR in place, with the UPDATE pre-check.
+- Regression test asserts one CR per name, the new pin, the retained
+  history, and the CREATE eval.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.8`
+
 ## v1.0.7 (2026-12-12)
 
 whoami is authn-only, as designed.
