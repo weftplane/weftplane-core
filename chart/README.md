@@ -74,7 +74,7 @@ Alternatively stage your own token via `bootstrap.existingSecret`
 | `tls.clientIdentity` | `""` | Expected peer CommonName on the internal listener. Empty defaults to the `sa/gate` pin when mTLS is configured |
 | `resources` | 100m/128Mi requests, 500m/256Mi limits | Pod resources |
 | `probes.livenessPath` / `probes.readinessPath` | `/healthz` / `/readyz` | Probe paths |
-| `rbac.create` | `true` | Create ServiceAccount + RBAC. Disable only for dev runs without a cluster (the affected endpoints degrade to explicit 503s) |
+| `rbac.create` | `true` | Create the ServiceAccount plus the ClusterRole (gateway CR CRUD; VWC and AgentFleet watches), bootstrap Role, and sandbox Role. Disable only for dev runs without a cluster: CR endpoints then degrade to explicit 503s, and an in-cluster fresh install rejects boot unless `bootstrap.existingSecret` stages `WEFT_BOOTSTRAP_TOKEN` (auto-mint has no Secret-write RBAC) |
 | `config.registryURL` | `""` | Registry spoke endpoint. Required for in-cluster installs (startup fails without it); empty disables the artifact proxy |
 | `config.gateURL` | `""` | Gate **admission** endpoint (`:9443`, not its ops port). Unset/unreachable = the advisory pre-check records unavailable and proceeds |
 | `config.fleetURL` | `""` | Fleet internal endpoint; arms the desired-state projector + status fan-in relay. Unset = relay disabled |
