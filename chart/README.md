@@ -25,7 +25,9 @@ pinned release install, prefer the OCI path above (`--version <version>`).
 ## What it deploys
 
 A `weftplane-core` Deployment, Service, and ServiceAccount with RBAC for the
-`agents.weftplane.io` CRD gateway and the policy-enforcement watch, plus a
+`agents.weftplane.io` CRD gateway, the policy-enforcement watch, and the
+read-only AgentFleet watch used by the fleet projector; a bootstrap-delivery Role
+pinned to `weftplane-core-bootstrap` in the release namespace; and a
 namespaced sandbox Role in the sandbox system namespace (default
 `weftplane-system`) covering SandboxRun and run-lease Secret writes. The
 public listener (default port `8081`) serves the REST surface plus
