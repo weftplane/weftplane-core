@@ -50,7 +50,7 @@ probes:
   livenessPath: /healthz
   readinessPath: /readyz
 
-# Cluster access: the AgentRelease/AgentDefinition CRUD gateway and
+# Cluster access: the AgentRelease/AgentDefinition/MCPArtifact CRUD gateway and
 # the §7.9 policy watch (VWC list) need a ServiceAccount with RBAC. Disable
 # only for dev runs without a cluster (endpoints degrade to explicit 503s).
 rbac:

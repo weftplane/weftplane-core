@@ -1,7 +1,8 @@
 {{- if .Values.rbac.create }}
 # Least privilege for the C4 gateway (frozen-CR CRUD over project
-# namespaces), the §7.9 policy watch (VWC list), and the fleet projector's
-# AgentFleet watch (read-only — Fleet is the CR's writer). No
+# namespaces — AgentRelease, AgentDefinition, and MCPArtifact), the §7.9
+# policy watch (VWC list), and the fleet projector's AgentFleet watch
+# (read-only — Fleet is the CR's writer). No
 # cluster-wide secrets and no subresources beyond status reads the
 # informer cache performs; the one Secret Core may touch rides the
 # namespaced Role below.
@@ -13,7 +14,7 @@ metadata:
     {{- include "weftplane-core.labels" . | nindent 4 }}
 rules:
   - apiGroups: [agents.weftplane.io]
-    resources: [agentreleases, agentdefinitions]
+    resources: [agentreleases, agentdefinitions, mcpartifacts]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [agents.weftplane.io]
     resources: [agentfleets]
