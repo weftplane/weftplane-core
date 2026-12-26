@@ -2358,6 +2358,7 @@ components:
       properties:
         id: { type: string, format: uuid, readOnly: true }
         scope: { type: string, enum: [platform, workspace, project, resource] }
+        workspaceId: { type: string, format: uuid, readOnly: true }
         workspace: { type: string, readOnly: true }
         project: { type: string, readOnly: true }
         resource:

@@ -3,6 +3,25 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.9 (2026-12-27)
+
+Role bindings carry the workspace UUID, and Core's ClusterRole covers MCPArtifacts.
+
+- `GET /v1/whoami` workspace-, project-, and resource-scoped role bindings
+  now include `workspaceId` (the workspace UUID) alongside `workspace` (the
+  display name), so callers no longer need a separate workspace lookup to
+  address the binding's tenant. Platform bindings omit it because they have
+  no workspace.
+- Workspace-, project-, and resource-scoped role bindings returned by the
+  role-binding list/create APIs now emit the same `workspaceId` field
+  (`RoleBinding.workspaceId` in the OpenAPI schema); platform bindings omit
+  it because they have no workspace.
+- The chart's ClusterRole now grants CRUD on `mcpartifacts` alongside
+  `agentreleases` and `agentdefinitions` under `agents.weftplane.io`, so the
+  C4 gateway's MCPArtifact writes are authorized.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.9`
+
 ## v1.0.8 (2026-12-16)
 
 Re-deploying a moved artifact pin replaces the release object.

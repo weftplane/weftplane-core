@@ -36,20 +36,22 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 		ID   string `json:"id"`
 	}
 	type bindingJSON struct {
-		ID        string      `json:"id"`
-		Scope     string      `json:"scope"`
-		Workspace *string     `json:"workspace,omitempty"`
-		Project   *string     `json:"project,omitempty"`
-		Resource  *string     `json:"resource,omitempty"`
-		Role      any         `json:"role"`
-		Subject   subjectJSON `json:"subject"`
-		CreatedAt string      `json:"createdAt"`
+		ID          string      `json:"id"`
+		Scope       string      `json:"scope"`
+		WorkspaceID *string     `json:"workspaceId,omitempty"`
+		Workspace   *string     `json:"workspace,omitempty"`
+		Project     *string     `json:"project,omitempty"`
+		Resource    *string     `json:"resource,omitempty"`
+		Role        any         `json:"role"`
+		Subject     subjectJSON `json:"subject"`
+		CreatedAt   string      `json:"createdAt"`
 	}
 	bindings := make([]bindingJSON, 0, len(rows))
 	for _, b := range rows {
 		bj := bindingJSON{
 			ID: b.ID, Scope: b.Scope,
-			Workspace: b.Workspace, Project: b.Project,
+			WorkspaceID: b.WorkspaceID,
+			Workspace:   b.Workspace, Project: b.Project,
 			Subject:   subjectJSON{Type: subjectWire(b.SubjectType), ID: b.SubjectID},
 			CreatedAt: b.CreatedAt.UTC().Format(timeRFC3339),
 		}

@@ -68,6 +68,7 @@ func (s *Store) CollectBindings(ctx context.Context, subjectType, subjectID stri
 type RoleBindingRow struct {
 	ID           string
 	Scope        string
+	WorkspaceID  *string
 	Workspace    *string
 	Project      *string
 	ResourceType *string
@@ -83,7 +84,7 @@ type RoleBindingRow struct {
 // display names joined.
 func (s *Store) ListBindings(ctx context.Context, subjectType, subjectID string, groupIDs []string) ([]RoleBindingRow, error) {
 	rows, err := s.Pool.Query(ctx, `
-		select b.id::text, b.scope, w.name, pr.name,
+		select b.id::text, b.scope, b.workspace_id::text, w.name, pr.name,
 		       b.resource_type, b.resource_id,
 		       b.role_name, cr.id::text,
 		       b.subject_type, b.subject_id::text, b.created_at
@@ -101,7 +102,7 @@ func (s *Store) ListBindings(ctx context.Context, subjectType, subjectID string,
 	var out []RoleBindingRow
 	for rows.Next() {
 		var b RoleBindingRow
-		if err := rows.Scan(&b.ID, &b.Scope, &b.Workspace, &b.Project,
+		if err := rows.Scan(&b.ID, &b.Scope, &b.WorkspaceID, &b.Workspace, &b.Project,
 			&b.ResourceType, &b.ResourceID,
 			&b.RoleName, &b.CustomRoleID,
 			&b.SubjectType, &b.SubjectID, &b.CreatedAt); err != nil {
@@ -223,7 +224,7 @@ func (s *Store) CreateBinding(ctx context.Context, b BindingCreate, audit *Audit
 func (s *Store) getBindingRow(ctx context.Context, id string) (RoleBindingRow, error) {
 	var b RoleBindingRow
 	err := s.Pool.QueryRow(ctx, `
-		select b.id::text, b.scope, w.name, pr.name,
+		select b.id::text, b.scope, b.workspace_id::text, w.name, pr.name,
 		       b.resource_type, b.resource_id,
 		       b.role_name, cr.id::text,
 		       b.subject_type, b.subject_id::text, b.created_at
@@ -232,7 +233,7 @@ func (s *Store) getBindingRow(ctx context.Context, id string) (RoleBindingRow, e
 		  left join iam.projects pr on pr.id = b.project_id
 		  left join iam.custom_roles cr on cr.id = b.custom_role_id
 		 where b.id = $1::uuid`, id,
-	).Scan(&b.ID, &b.Scope, &b.Workspace, &b.Project,
+	).Scan(&b.ID, &b.Scope, &b.WorkspaceID, &b.Workspace, &b.Project,
 		&b.ResourceType, &b.ResourceID,
 		&b.RoleName, &b.CustomRoleID,
 		&b.SubjectType, &b.SubjectID, &b.CreatedAt)
@@ -325,7 +326,7 @@ func (s *Store) ListBindingsByScope(ctx context.Context, scope, workspaceID, pro
 	}
 
 	query := `
-		select b.id::text, b.scope, w.name, pr.name,
+		select b.id::text, b.scope, b.workspace_id::text, w.name, pr.name,
 		       b.resource_type, b.resource_id,
 		       b.role_name, cr.id::text,
 		       b.subject_type, b.subject_id::text, b.created_at
@@ -360,7 +361,7 @@ func scanBindingPage(ctx context.Context, s *Store, rows pgx.Rows, qerr error, t
 	items := []RoleBindingRow{}
 	for rows.Next() {
 		var b RoleBindingRow
-		if err := rows.Scan(&b.ID, &b.Scope, &b.Workspace, &b.Project,
+		if err := rows.Scan(&b.ID, &b.Scope, &b.WorkspaceID, &b.Workspace, &b.Project,
 			&b.ResourceType, &b.ResourceID,
 			&b.RoleName, &b.CustomRoleID,
 			&b.SubjectType, &b.SubjectID, &b.CreatedAt); err != nil {
