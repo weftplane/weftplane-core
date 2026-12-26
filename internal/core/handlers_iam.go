@@ -357,14 +357,15 @@ type subjectJSON struct {
 }
 
 type roleBindingJSON struct {
-	ID        string      `json:"id"`
-	Scope     string      `json:"scope"`
-	Workspace string      `json:"workspace,omitempty"`
-	Project   string      `json:"project,omitempty"`
-	Resource  string      `json:"resource,omitempty"`
-	Role      roleRefJSON `json:"role"`
-	Subject   subjectJSON `json:"subject"`
-	CreatedAt string      `json:"createdAt"`
+	ID          string      `json:"id"`
+	Scope       string      `json:"scope"`
+	WorkspaceID string      `json:"workspaceId,omitempty"`
+	Workspace   string      `json:"workspace,omitempty"`
+	Project     string      `json:"project,omitempty"`
+	Resource    string      `json:"resource,omitempty"`
+	Role        roleRefJSON `json:"role"`
+	Subject     subjectJSON `json:"subject"`
+	CreatedAt   string      `json:"createdAt"`
 }
 
 func renderRoleBinding(b store.RoleBindingRow) roleBindingJSON {
@@ -372,6 +373,9 @@ func renderRoleBinding(b store.RoleBindingRow) roleBindingJSON {
 		ID: b.ID, Scope: b.Scope,
 		Subject:   subjectJSON{Type: b.SubjectType, ID: b.SubjectID},
 		CreatedAt: b.CreatedAt.UTC().Format(timeRFC3339),
+	}
+	if b.WorkspaceID != nil {
+		out.WorkspaceID = *b.WorkspaceID
 	}
 	if b.Workspace != nil {
 		out.Workspace = *b.Workspace

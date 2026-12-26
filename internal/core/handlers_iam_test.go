@@ -299,6 +299,9 @@ func TestIAMBindings(t *testing.T) {
 	if wsb["scope"] != "workspace" {
 		t.Errorf("scope = %v", wsb["scope"])
 	}
+	if wsb["workspaceId"] != f.ws.ID {
+		t.Errorf("workspace binding workspaceId = %v, want %s", wsb["workspaceId"], f.ws.ID)
+	}
 
 	// Project-scope via the project path: project comes from the path.
 	w = iamDo(f, t, http.MethodPost, projBase+"/role_bindings",
@@ -309,6 +312,9 @@ func TestIAMBindings(t *testing.T) {
 	pb := iamJSON(t, w)
 	if pb["project"] != "alpha" {
 		t.Errorf("project = %v, want alpha", pb["project"])
+	}
+	if pb["workspaceId"] != f.ws.ID {
+		t.Errorf("project binding workspaceId = %v, want %s", pb["workspaceId"], f.ws.ID)
 	}
 	pid, _ := pb["id"].(string)
 
@@ -321,6 +327,9 @@ func TestIAMBindings(t *testing.T) {
 	rb := iamJSON(t, w)
 	if res, _ := rb["resource"].(string); res != "release/ns1/name1" {
 		t.Errorf("resource = %v", rb["resource"])
+	}
+	if rb["workspaceId"] != f.ws.ID {
+		t.Errorf("resource binding workspaceId = %v, want %s", rb["workspaceId"], f.ws.ID)
 	}
 	rid, _ := rb["id"].(string)
 
@@ -354,12 +363,21 @@ func TestIAMBindings(t *testing.T) {
 		if it["scope"] != "workspace" {
 			t.Errorf("ws list leaked scope %v", it["scope"])
 		}
+		if it["workspaceId"] != f.ws.ID {
+			t.Errorf("ws list workspaceId = %v, want %s", it["workspaceId"], f.ws.ID)
+		}
 	}
 	if len(wsItems) != 3 {
 		t.Errorf("ws binding list len = %d, want 3", len(wsItems))
 	}
-	if items := iamItems(t, iamDo(f, t, http.MethodGet, projBase+"/role_bindings", "", f.admin)); len(items) != 1 {
-		t.Errorf("project binding list len = %d, want 1 (resource binding remains)", len(items))
+	projItems := iamItems(t, iamDo(f, t, http.MethodGet, projBase+"/role_bindings", "", f.admin))
+	if len(projItems) != 1 {
+		t.Errorf("project binding list len = %d, want 1 (resource binding remains)", len(projItems))
+	}
+	for _, it := range projItems {
+		if it["workspaceId"] != f.ws.ID {
+			t.Errorf("project list workspaceId = %v, want %s", it["workspaceId"], f.ws.ID)
+		}
 	}
 }
 
@@ -370,10 +388,20 @@ func TestIAMPlatformBindings(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("platform binding: %d %s", w.Code, w.Body.String())
 	}
-	id, _ := iamJSON(t, w)["id"].(string)
+	created := iamJSON(t, w)
+	if _, ok := created["workspaceId"]; ok {
+		t.Errorf("platform binding emitted workspaceId = %v, want omitted", created["workspaceId"])
+	}
+	id, _ := created["id"].(string)
 
-	if items := iamItems(t, iamDo(f, t, http.MethodGet, "/v1/platform/role_bindings", "", f.pa)); len(items) < 1 {
+	items := iamItems(t, iamDo(f, t, http.MethodGet, "/v1/platform/role_bindings", "", f.pa))
+	if len(items) < 1 {
 		t.Error("platform list empty")
+	}
+	for _, it := range items {
+		if _, ok := it["workspaceId"]; ok {
+			t.Errorf("platform list emitted workspaceId = %v, want omitted", it["workspaceId"])
+		}
 	}
 	// Workspace-scope admin is not a PA: denied on the platform surface.
 	if w := iamDo(f, t, http.MethodGet, "/v1/platform/role_bindings", "", f.admin); w.Code != http.StatusForbidden {

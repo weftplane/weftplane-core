@@ -532,6 +532,7 @@ RoleBinding:
   required: [scope, subject, role]
   properties:
     scope:       { type: string, enum: [platform, workspace, project, resource] }
+    workspaceId: { type: string, format: uuid, readOnly: true }
     workspace:   { type: string }            # name
     project:     { type: string }
     resource:    { type: string, pattern: '^[a-z]+/[\w.-]+/[\w.-]+$' }  # kind/ns/name

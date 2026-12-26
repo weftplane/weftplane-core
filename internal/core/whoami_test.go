@@ -74,9 +74,10 @@ func TestWhoamiAuthnOnly(t *testing.T) {
 				ID   string `json:"id"`
 			} `json:"principal"`
 			Bindings []struct {
-				Scope     string  `json:"scope"`
-				Workspace *string `json:"workspace"`
-				Role      string  `json:"role"`
+				Scope       string  `json:"scope"`
+				WorkspaceID *string `json:"workspaceId"`
+				Workspace   *string `json:"workspace"`
+				Role        string  `json:"role"`
 			} `json:"bindings"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
@@ -91,6 +92,55 @@ func TestWhoamiAuthnOnly(t *testing.T) {
 		b := out.Bindings[0]
 		if b.Scope != "workspace" || b.Workspace == nil || *b.Workspace != ws.Name || b.Role != "viewer" {
 			t.Errorf("binding = %+v, want workspace %s viewer", b, ws.Name)
+		}
+		if b.WorkspaceID == nil || *b.WorkspaceID != ws.ID {
+			t.Errorf("binding workspaceId = %v, want %s", b.WorkspaceID, ws.ID)
+		}
+	})
+
+	t.Run("project and resource bindings carry workspaceId", func(t *testing.T) {
+		proj, err := st.CreateProject(ctx, ws.ID, ws.Name, uniqueName("wp"),
+			&store.AuditEntry{ActorType: "user"})
+		if err != nil {
+			t.Fatalf("create project: %v", err)
+		}
+		mixedUser, mixedSess := whoamiUser(t, st, uniqueName("whoami-mixed"))
+		if _, err := st.Pool.Exec(ctx,
+			`insert into iam.role_bindings (id, workspace_id, project_id, scope, role_name, subject_type, subject_id, created_by)
+			 values ($1::uuid,$2::uuid,$3::uuid,'project','viewer','user',$4::uuid,$4::uuid)`,
+			store.UUIDv7(), ws.ID, proj.ID, mixedUser); err != nil {
+			t.Fatalf("project binding: %v", err)
+		}
+		if _, err := st.Pool.Exec(ctx,
+			`insert into iam.role_bindings (id, workspace_id, project_id, resource_type, resource_id, scope, role_name, subject_type, subject_id, created_by)
+			 values ($1::uuid,$2::uuid,$3::uuid,'release','ns/name','resource','viewer','user',$4::uuid,$4::uuid)`,
+			store.UUIDv7(), ws.ID, proj.ID, mixedUser); err != nil {
+			t.Fatalf("resource binding: %v", err)
+		}
+
+		w := whoamiGet(t, s, h, mixedUser, mixedSess)
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body.String())
+		}
+		var out struct {
+			Bindings []struct {
+				Scope       string  `json:"scope"`
+				WorkspaceID *string `json:"workspaceId"`
+			} `json:"bindings"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode: %v: %s", err, w.Body.String())
+		}
+		if len(out.Bindings) != 2 {
+			t.Fatalf("bindings = %+v, want project and resource", out.Bindings)
+		}
+		for _, b := range out.Bindings {
+			if b.Scope != "project" && b.Scope != "resource" {
+				t.Errorf("unexpected binding scope %q", b.Scope)
+			}
+			if b.WorkspaceID == nil || *b.WorkspaceID != ws.ID {
+				t.Errorf("%s binding workspaceId = %v, want %s", b.Scope, b.WorkspaceID, ws.ID)
+			}
 		}
 	})
 
