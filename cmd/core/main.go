@@ -13,7 +13,9 @@
 // the chart-issued sa/gate cert uses CN sa/gate. CORE_FLEET_URL +
 // CORE_FLEET_CLIENT_CERT/KEY/CA arm the Fleet relay (desired-state
 // projection + status fan-in; unset = disabled — dev has
-// no Fleet). WEFT_BOOTSTRAP_TOKEN (chart secretKeyRef) stages
+// no Fleet). CORE_WEBHOOK_SECRET_KEY (required; chart-generated stable
+// Secret) keys webhook secret encryption at rest; empty fails startup.
+// WEFT_BOOTSTRAP_TOKEN (chart secretKeyRef) stages
 // the §7.5 first-run admin token in place of auto-mint; POD_NAMESPACE is
 // the fieldRef'd target namespace for the auto-mint delivery Secret.
 package main
@@ -49,15 +51,48 @@ const defaultPort = "8081"
 
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	if len(os.Args) > 1 && os.Args[1] == "drain" {
+		if err := runDrainClient(); err != nil {
+			log.Error("drain failed", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(log); err != nil {
 		log.Error("core failed", "err", err)
 		os.Exit(1)
 	}
 }
 
+// runDrainClient is the preStop exec hook: POST the shared drain token to
+// the local ops listener and wait out the bounded drain delay.
+func runDrainClient() error {
+	token := os.Getenv("CORE_DRAIN_TOKEN")
+	if token == "" {
+		return errors.New("CORE_DRAIN_TOKEN is required for the drain hook")
+	}
+	port := envOr("PORT", defaultPort)
+	req, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:"+port+"/internal/drain", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Weftplane-Drain-Token", token)
+	client := &http.Client{Timeout: 35 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("drain endpoint returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 func run(log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	applyRateLimitOverrides()
 
 	// In-cluster runs (the chart is the only production
 	// vehicle) fail fast without CORE_REGISTRY_URL — a nil registry would
@@ -65,6 +100,10 @@ func run(log *slog.Logger) error {
 	// loop. Laptop/dev (no KUBERNETES_SERVICE_HOST) stays lenient.
 	if os.Getenv("KUBERNETES_SERVICE_HOST") != "" && os.Getenv("CORE_REGISTRY_URL") == "" {
 		return errors.New("CORE_REGISTRY_URL is required when running in-cluster: F4 has no resolver to defer to")
+	}
+	webhookKey := []byte(os.Getenv("CORE_WEBHOOK_SECRET_KEY"))
+	if len(webhookKey) == 0 {
+		return errors.New("CORE_WEBHOOK_SECRET_KEY is required: webhook secrets must be encrypted with a stable key (the chart provides weftplane-core-webhook)")
 	}
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -79,10 +118,6 @@ func run(log *slog.Logger) error {
 	if err := st.Migrate(ctx); err != nil {
 		return err
 	}
-
-	// Lease refresh + the hourly GC pass (§3.3, §5.6 rule 6) ride one
-	// background goroutine that dies with the process context.
-	go runMaintenance(ctx, st, log)
 
 	signer, verify, err := loadKeys()
 	if err != nil {
@@ -121,20 +156,45 @@ func run(log *slog.Logger) error {
 
 	server, err := core.New(st, signer, core.Config{
 		VerifyPEMs: verify, Gateway: gw, Policy: policy,
-		RegistryURL:        os.Getenv("CORE_REGISTRY_URL"),
-		GateURL:            os.Getenv("CORE_GATE_URL"),
-		GateClientCert:     gateCert,
-		GateClientKey:      gateKey,
-		GateCA:             gateCA,
-		IDPIssuer:          os.Getenv("CORE_IDP_ISSUER"),
-		IDPAudience:        os.Getenv("CORE_IDP_AUDIENCE"),
-		AdmissionPrincipal: core.ServiceAccountPrincipal(),
-		RateLimit:          ratelimit.New(),
-		TrustedProxyHops:   envInt("WEFT_TRUSTED_PROXY_HOPS"),
+		RegistryURL:                 os.Getenv("CORE_REGISTRY_URL"),
+		GateURL:                     os.Getenv("CORE_GATE_URL"),
+		GateClientCert:              gateCert,
+		GateClientKey:               gateKey,
+		GateCA:                      gateCA,
+		IDPIssuer:                   os.Getenv("CORE_IDP_ISSUER"),
+		IDPAudience:                 os.Getenv("CORE_IDP_AUDIENCE"),
+		AdmissionPrincipal:          core.ServiceAccountPrincipal(),
+		RateLimit:                   ratelimit.New(),
+		TrustedProxyHops:            envInt("WEFT_TRUSTED_PROXY_HOPS"),
+		CORSAllowOrigins:            envList("CORE_CORS_ALLOW_ORIGINS"),
+		WebhookSecretKey:            webhookKey,
+		WebhookEgressProxyURL:       os.Getenv("CORE_WEBHOOK_EGRESS_PROXY_URL"),
+		WebhookDestinationAllowlist: envList("CORE_WEBHOOK_DESTINATION_ALLOWLIST"),
+		WebhookPollInterval:         envDuration("CORE_WEBHOOK_POLL_INTERVAL"),
+		PublishTimeout:              envDuration("CORE_PUBLISH_TIMEOUT"),
+		AuditAnchorSinkURL:          os.Getenv("CORE_AUDIT_ANCHOR_SINK_URL"),
+		AuditAnchorSinkToken:        os.Getenv("CORE_AUDIT_ANCHOR_SINK_TOKEN"),
+		AuditVerifyTailInterval:     envDuration("CORE_AUDIT_VERIFY_TAIL_INTERVAL"),
+		AuditVerifyFullInterval:     envDuration("CORE_AUDIT_VERIFY_FULL_INTERVAL"),
+		WorkspaceFinalizeInterval:   envDuration("CORE_WORKSPACE_FINALIZE_INTERVAL"),
+		LogSourceMode:               os.Getenv("CORE_LOG_SOURCE_MODE"),
+		DrainDelay:                  envDuration("CORE_DRAIN_DELAY"),
+		DrainToken:                  os.Getenv("CORE_DRAIN_TOKEN"),
+		FeatureFlags:                envFeatureFlags("CORE_FEATURE_FLAGS"),
+		FleetNamespace:              os.Getenv("CORE_FLEET_NAMESPACE"),
+		ConsoleURL:                  os.Getenv("CORE_CONSOLE_URL"),
+		LinkIssuer:                  os.Getenv("CORE_LINK_ISSUER"),
 	})
 	if err != nil {
 		return err
 	}
+
+	server.StartBackground(ctx)
+	// Lease refresh + hourly GC + workspace finalize (§3.3, §5.5, §5.6
+	// rule 6) ride one background goroutine that dies with the process
+	// context. Workspace finalize runs on its own interval.
+	go runMaintenance(ctx, st, log, server.FinalizeWorkspacesOnce,
+		envDurationOr("CORE_WORKSPACE_FINALIZE_INTERVAL", time.Hour))
 
 	// C7 hub (design-fleet.md §5): agent cert issuance from the platform
 	// intermediate; dev without one gets an ephemeral CA (registers die
@@ -166,14 +226,15 @@ func run(log *slog.Logger) error {
 	} else {
 		hub = controlstream.NewHub(st, agentCA, log, os.Getenv("CORE_HUB_ENDPOINT"), nil)
 	}
+	hub.SetAuditForwardVerifier(core.NewGateDecisionFrameVerifier())
 
 	addr := ":" + envOr("PORT", defaultPort)
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           server.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
-		// WriteTimeout/IdleTimeout added per scaffold review N-8 once the
-		// streaming surfaces (§5.7) exist.
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	errCh := make(chan error, 1)
@@ -589,4 +650,89 @@ func envInt(key string) int {
 		return 0
 	}
 	return n
+}
+
+// envList splits a comma-separated env value, trimming blanks.
+func envList(key string) []string {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// applyRateLimitOverrides mutates the §7.4 class defaults from the optional
+// CORE_RATE_LIMIT_* env knobs before serving starts. Both values must be
+// positive; a partial pair leaves the built-in class unchanged.
+func applyRateLimitOverrides() {
+	override := func(class *ratelimit.Class, prefix string) {
+		perMinute := envPositiveInt(prefix + "_PER_MINUTE")
+		burst := envPositiveInt(prefix + "_BURST")
+		if perMinute == 0 || burst == 0 {
+			return
+		}
+		class.PerMinute, class.Burst = perMinute, burst
+	}
+	override(&ratelimit.Auth, "CORE_RATE_LIMIT_AUTH")
+	override(&ratelimit.Default, "CORE_RATE_LIMIT_DEFAULT")
+	override(&ratelimit.WorkspaceWrites, "CORE_RATE_LIMIT_WORKSPACE_WRITES")
+	override(&ratelimit.Webhooks, "CORE_RATE_LIMIT_WEBHOOKS")
+}
+
+func envPositiveInt(key string) int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(key)))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func envFeatureFlags(key string) map[string]any {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	out := map[string]any{}
+	for _, part := range strings.Split(raw, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || k == "" {
+			continue
+		}
+		if b, err := strconv.ParseBool(v); err == nil {
+			out[k] = b
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// envDuration parses a Go duration env value; unset/invalid yields 0 (the
+// server applies its documented default).
+func envDuration(key string) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0
+	}
+	return d
+}
+
+func envDurationOr(key string, fallback time.Duration) time.Duration {
+	if d := envDuration(key); d > 0 {
+		return d
+	}
+	return fallback
 }

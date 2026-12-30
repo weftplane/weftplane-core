@@ -3,6 +3,303 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.10 (2026-12-30)
+
+Gap-closure train: publish orchestration, events/webhooks and log streaming, workspace lifecycle, IAM/audit/fleet hardening, and chart RBAC/network-policy operations.
+
+Gap-closure, cross-repo alignment, and core-review fix pass. Database
+migrations 0010 and 0011 are additive (new columns/tables/indexes only), but
+several API and deployment behaviors change and require coordination with
+Registry, Gate, Fleet, Console, and CLI; see **Changed / compatibility**
+below before upgrading from v1.0.9.
+
+### Added
+
+- Publish orchestration `POST /v1/workspaces/{workspace}/publishes`: accepts
+  exactly one of `stagingRef` (Registry publish session) or an inline
+  `artifact` (`name`, `version`, raw JSON-object `descriptor`, `layers`;
+  optional `labels`, `channels`, `expectedVersion`). Inline artifacts are
+  bounded to 8 layers with non-empty `mediaType` and `contentBase64`. Inline
+  publishes call Registry `publish/stage` with the descriptor bytes preserved
+  verbatim, run the Gate publish-policy pre-check, then commit; responses
+  include `digest`, `releaseDigest`, `policyState`, and `policyPending`, and
+  audit/events record the descriptor, spec, manifest, and release digests.
+  Gate deny remains `422 policy-denied`; unavailable Gate commits
+  `policyPending` unless workspace `publish.fail-closed` is set.
+- Core-proxied Registry publish-session routes for Console/CLI:
+  `POST /v1/workspaces/{workspace}/publish/sessions` (raw descriptor bytes
+  forwarded, returns `{session, report, pushPlan}`),
+  `GET /v1/publish/sessions/{id}` and
+  `PUT /v1/publish/sessions/{id}/manifest` (envelope or session-shaped
+  passthrough, optional `?workspace=`), and optional `DELETE` cancellation.
+  `Idempotency-Key` is forwarded when present (never on GET) and Registry
+  responses preserve status/headers. Core adds no replay layer on these proxy
+  routes; Registry replays only inline stage and commit, not session create,
+  manifest reconciliation, or cancel.
+- Eventing and webhooks: CloudEvents 1.0 outbox, workspace/platform event
+  feeds, webhook subscription CRUD with signed handshake activation, HMAC-SHA256
+  delivery with key rotation overlap, retry/backoff/dead-letter/auto-pause,
+  `:rotate`/`:test`, and SSRF-safe https endpoint validation with optional
+  egress proxy/allowlist.
+- Log streaming SSE/WebSocket routes with 30 s single-use tickets, 256 KiB
+  resume ring and `Last-Event-ID` replay/resync, direct pod-tail or proxy
+  sources, per-token/per-IP concurrency caps, and 15 s write deadlines.
+- Cursor pagination, `?fields` projection, and `?sort` across collection
+  routes (workspaces, sessions, roles, groups, service accounts/tokens,
+  releases, definitions, events, audit, webhook subscriptions, fleets);
+  unknown `?fields` names now return `400 validation-failed` instead of
+  silently emitting empty objects.
+- Idempotency coverage on all Core-owned unsafe routes (workspace delete,
+  session delete, approval decisions, fleet abort, etc.) with 24 h replay, credential
+  scrubbing at rest, `Content-Type` preservation on replay, and a 32 MiB body
+  cap for inline publishes while other routes retain the 1 MiB cap.
+- Workspace-delete finalizer job (7-day grace, IAM/project/webhook cleanup,
+  reserved pending namespace-cleanup intent rows, Registry artifact
+  tombstoning, `io.weftplane.workspace.deleted`) and background audit verifier with
+  hourly-tail/weekly-full runs, stale-row interruption, anchor persistence,
+  optional NDJSON anchor sink, and `GET /v1/audit/verify`.
+- Workspace quotas for projects, releases, API tokens, webhook subscriptions,
+  and clusters (`403 quota-exceeded`).
+- Sandbox C9 identity: `SandboxRun` annotation allowlist accepts
+  `weftplane.io/sandbox: "true"` plus optional `weftplane.release.digest`
+  validated by `^sha256:[a-f0-9]{64}$`; unknown annotations are refused.
+- Workspace Fleet REST: `GET /v1/workspaces/{workspace}/fleets`,
+  `GET .../fleets/{name}` (`release.read`), and
+  `POST .../fleets/{name}:abort` (`release.write`; applies a key-scoped JSON
+  merge patch setting `agents.weftplane.io/fleet-abort` to `<generation>` or
+  `<generation>:rollback` while preserving existing annotations such as
+  Fleet's workspace marker and opaque `weftplane.io/release-namespace`, audits
+  `fleet.abort`, 404/409/503 mapping). Core creates AgentReleases in `wp-*`
+  project namespaces while Fleet runs in `weftplane-system`; AgentFleets
+  referencing an outside release carry `weftplane.io/release-namespace=<project
+  namespace>` (absent → AgentFleet namespace; invalid DNS-1123 label → Fleet
+  fails closed and removes the marker), and Fleet mirrors that marker onto
+  the AgentFleet metadata annotation `weftplane.io/workspace` in the
+  AgentFleet/Core fleet namespace. Core
+  reads/aborts AgentFleets only in `CORE_FLEET_NAMESPACE`
+  (default `weftplane-system`), preserves `weftplane.io/release-namespace`
+  opaquely, and does not create AgentFleets or patch them for placement/routing
+  (only the key-scoped abort annotation `agents.weftplane.io/fleet-abort` via
+  `POST .../fleets/{name}:abort`, preserving existing annotations). Chart
+  ClusterRole now grants get/list/watch/patch only on `agentfleets`.
+- Console deep-link mint `POST /v1/workspaces/{workspace}/dashboard/links`:
+  allowlisted Lens views only (`/lens/traces`, `/lens/usage`, `/lens/cost`,
+  `/lens/reconciliation`, `/lens/deploy-events`), ES256 compact JWS with active
+  `kid`, `aud=weftplane-console`, issuer `CORE_LINK_ISSUER`
+  (default `https://core.weftplane.internal`), 300 s expiry, `wfp_ws`/`wfp_view`,
+  `Cache-Control: no-store`, optional `<CORE_CONSOLE_URL>/link?slt=…` URL, and
+  audit `dashboard.link` without the token.
+- Ops/chart resources: ConfigMap, HPA, PDB, default-deny NetworkPolicy,
+  preStop drain, CORS allowlist, expanded metrics, `POST /internal/drain`,
+  and `docs/runbooks.md`.
+- CI/release hardening: envtest, chart render tests, contract suite
+  (schemathesis with `schemathesis.toml`, OpenAPI route conformance,
+  `openapi-diff`), k6 smoke/load profiles, gosec/govulncheck/semgrep, and
+  cosign image/chart signing plus CycloneDX SBOM attestation.
+- Cross-repo contract tests covering inline publish, publish-session proxy
+  shapes, Fleet REST/abort, deep-link JWT validation, and large idempotent
+  inline publishes.
+- Durable webhook endpoint proof (`events.webhook_subscriptions.handshake_completed_at`,
+  `handshake_endpoint_url`; migration 0011) with conditional completion bound
+  to pending status and the challenged URL. Legacy active rows are backfilled;
+  URL changes, pauses, and `auto_paused` clear proof and require a fresh
+  handshake. The handshake worker is bounded-parallel (`concurrency=5`, 15 s
+  each, 20 s sweep budget) instead of serial.
+- Workspace-scoped cluster quota accounting (`iam.clusters.workspace_id`;
+  migration 0011) and durable Registry tombstone retry queue
+  (`events.workspace_artifact_tombstones`) with maintenance-pass retries,
+  backfill from retained artifact events, attempt/error tracking, and
+  idempotent completion. Namespace cleanup rows are reserved pending intent
+  only — cleanup is not automated: Core has no consumer/routing, C7 has no
+  cleanup command frame, Cluster Agents have no Namespace delete path/RBAC,
+  and the Fleet controller has no workload-cluster credentials. A hub→agent
+  cleanup frame plus acknowledgement contract amendment is required; do not
+  claim agents process these rows (reconcile manually/externally meanwhile).
+  AgentRelease create/upsert/replace stamps the Core-owned
+  `weftplane.io/workspace=<workspace UUID>` annotation; Fleet mirrors that
+  marker onto AgentFleet metadata, and Core enforces the AgentFleet
+  annotation as the sole Fleet ownership authority.
+- Gate event ingest (`gate_events` + mirrored `events`) is transactional:
+  oversize/invalid mirrors roll back both rows so retries are safe.
+- Audit forwarding verifier (`GateDecisionFrameVerifier`) is wired into the
+  hub: fail-closed nonempty `clusterID`, `sha256:<64 hex>` bundle hash, JSON
+  object with no trailing data, nonblank string `decisionId`, and
+  `allow`/`deny` decision.
+- Chart-managed stable webhook/drain Secrets (`<fullname>-webhook`,
+  `<fullname>-drain`) using Helm `lookup` + `randAlphaNum 48` +
+  `helm.sh/resource-policy: keep`; rendering fails fast when
+  `existingSecret` is empty and `generate=false` (and for drain when preStop
+  drain is enabled). The Core binary also fails startup when
+  `CORE_WEBHOOK_SECRET_KEY` is empty, and webhook create/rotate fail closed
+  with `503 webhooks-unavailable` if encryption is unavailable; no lazy
+  per-process ephemeral key is generated.
+- Webhook delivery sweep claims and delivers up to 25 due deliveries per sweep
+  through a bounded worker pool (concurrency 5, 15 s per attempt, atomic
+  `ClaimDueDelivery` per worker) while remaining serialized per subscription,
+  so one slow endpoint cannot block other deliveries or claims.
+- Review regression suites: unit and Postgres integration tests for handshake
+  proof/transitions, tombstone retries/backfill, transactional Gate mirror,
+  literal prefix filters, publish ordering/identity/policyPending, quota and
+  workspace validation/cluster scoping, drain protection/readiness, malformed
+  WS frames, idempotency release/scope/detached completion, bounded-parallel
+  webhook delivery and concurrent `ClaimDueDelivery` race safety, fail-closed
+  webhook creation without a cipher, handler-panic claim release, RFC 6455
+  fragmentation/interleaved-control reassembly with non-minimal length
+  rejection, and `stagingRef` artifact-name derivation.
+
+### Changed / compatibility
+
+- **Webhook activation:** subscriptions are created `pending_handshake` and
+  cannot be forced `active` via PATCH (`409`); activation requires a durable
+  proof bound to the challenged endpoint. `auto_paused`, paused, or URL-changed
+  subscriptions need a fresh handshake before deliveries resume. Legacy active
+  rows are backfilled once by migration 0011. SSRF validation also denies IPv4-
+  mapped, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), and
+  Teredo (`2001::/32`) ranges, disables redirects, preserves Host, pins TLS SNI
+  to the validated address, and fails closed on invalid egress proxy URLs.
+- **Internal Registry calls** now always send `X-Weftplane-Service: core`
+  (alongside resolved actor/workspace/role/request context). Registry must
+  accept and validate the service header and accept `policyPending` on commit;
+  its responses use `policyState` `pending`/`clear`.
+- **`/internal/drain`** is `POST` only with header `X-Weftplane-Drain-Token`
+  (`GET` → `405 Allow: POST`; unconfigured token → `503`; missing/wrong token
+  → `401`). Calls are single-flight via CAS; delay is normalized to 1–30 s
+  (≤0 → 5 s default); readiness returns `503` while draining. The chart
+  preStop hook now runs `/weftplane-core drain` instead of an HTTP hook.
+- **Chart NetworkPolicy** default `publicAllowFrom` admits only the
+  `istio-system` namespaceSelector (not all cluster pods); override for other
+  ingress controllers or direct CIDR traffic.
+- **Inline publish ordering:** request/session validation and Gate pre-check
+  run before Registry stage; Gate deny or `expectedVersion` mismatch returns
+  before anything is staged. `policyPending` is propagated to Registry commit,
+  response (`policyState`/`policyPending`), audit detail, and
+  `artifact.published` event. `stagingRef` derives Gate identity/digests from
+  the session manifest/spec (fallback to manifest when spec digest absent).
+  Registry replays only inline stage and commit, not session create, manifest
+  reconciliation, or cancel; Core forwards `Idempotency-Key` on the proxied
+  session routes without adding a replay layer (Core's `/publishes`
+  orchestration route itself is idempotency-wrapped). `stagingRef` derives
+  artifact name from the part of `artifactKey` after the first `/` (falling
+  back to session id).
+- **Fleet REST isolation:** ownership is the AgentFleet metadata annotation
+  `weftplane.io/workspace=<workspace UUID>`, mirrored by Fleet from the
+  Core-stamped AgentRelease marker on each reconcile (watch/resync). Only
+  fleets whose annotation equals the path workspace UUID are owned; missing or
+  mismatched markers are unowned/foreign (fail closed) — omitted from lists
+  and `404` on get/abort before body read, mutation, or audit — until Fleet's
+  next reconcile (Core does not backfill AgentFleet markers). Core performs no
+  inference from AgentRelease names, namespaces, `weftplane.io/release-namespace`,
+  or `releaseRef`. Core reads/aborts fleets only in `CORE_FLEET_NAMESPACE`;
+  `weftplane.io/release-namespace` is Fleet's opaque annotation preserved by
+  Core (not resolved or validated by Core), and Core does not create AgentFleets
+  or patch them for placement/routing (its only AgentFleet patch is the
+  key-scoped abort annotation `agents.weftplane.io/fleet-abort` applied by
+  `POST /v1/workspaces/{workspace}/fleets/{name}:abort`, preserving existing
+  annotations).
+- **Workspace quotas and settings:** `quota` and `settings` are validated
+  before storage (non-object settings including explicit `null`, invalid
+  quota shapes/keys, NUL, unpaired surrogates, non-finite numbers → `400`);
+  `quota: null` clears to `{}`. `settings` must be a JSON object. Cluster
+  registration is workspace-scoped: with multiple live workspaces the caller
+  must pass `?workspace=<name>` (`400 validation-failed` missing, `404`
+  unknown; `wftctl` passes it), and `maxClusters` counts clusters per
+  workspace via `workspace_id`.
+- **Events/webhooks:** event-type prefix filters use literal SQL prefix
+  matching (`starts_with`) so `%`, `_`, and `\` are not LIKE wildcards.
+  `fleet.rollout_aborted` remains reserved in the event catalog with no Core
+  emitter constant (only the control-stream rollout-abort envelope exists).
+  Audit forwarding verifies only the Gate decision envelope shape; signature
+  verification stays an upstream Gate contract item.
+- **Idempotency:** key scope is `sha256(key, principal, method, RequestURI)`
+  (query string included); completion runs on a detached context
+  (`context.WithoutCancel` + 5 s timeout) so client cancellation still stores
+  the response; completion errors and non-JSON responses release the claim
+  instead of wedging; handler panics release the claim with a detached 5 s
+  timeout and re-propagate; empty bodies settle to `null`.
+- **Logs/WebSocket:** SSE writes clear/set 15 s per-write deadlines; the hub
+  replays a 256 KiB ring, closes slow subscribers with a final resync/drop and
+  channel close, and cleans up stream maps/refcounts. WebSocket parsing enforces
+  strict RFC 6455 framing (masking, valid opcodes/RSV, minimal length encoding,
+  control frames ≤125 bytes, fragmented text/binary reassembly with
+  interleaved control frames answered immediately and a 256 KiB reassembled
+  cap), closes malformed frames with `1002` (`0x03 0xEA`), sends 30 s server
+  pings, and ends normally with `1000`. Server frames remain unfragmented.
+- **Pagination/sorting/fields/metadata:** numeric-aware sort keys; a 50k-row or
+  100-page scan limit returns `422` `list-too-large` instead of unbounded
+  scans; unknown or empty-map `?fields` projections return `400`.
+- **OpenAPI** now documents publish/session ordering, `policyPending`/
+  `policyState`, quota/settings validation and null handling, idempotency
+  query scope, that session create/manifest/cancel are not replay/deduped, and
+  the `?workspace=<name>` cluster-registration requirement (`wftctl` passes
+  it). README, chart README, and design/runbook docs are aligned with the
+  above.
+- **Policy pin:** Gate policy webhook recognition requires the exact name
+  `weftplane-gate-policy.weftplane.io` and annotation
+  `weftplane.io/webhook-owner: gate`.
+- **Tests/CI:** `stream-soak.js` is invoked by the k6 job (self-skips unless
+  `CORE_TOKEN`/`STREAM_NAMESPACE`/`STREAM_RELEASE` are supplied by a live T2
+  release run); `hack/test-chart.sh` exercises `CORE_FLEET_NAMESPACE`,
+  `CORE_CONSOLE_URL`, and `CORE_LINK_ISSUER`; spoke tests assert the
+  `X-Weftplane-Service: core` header.
+
+### Changed
+
+- `POST /v1/workspaces/{workspace}/publishes` OpenAPI request schema now
+  requires exactly one of `stagingRef` or `artifact`; publish/session
+  operations document `artifact.publish`.
+- Publish flows return `releaseDigest` alongside `digest`; inline labels are
+  forwarded in Gate pre-check context and audit (not as a top-level Registry
+  stage field).
+- OpenAPI expanded for publish sessions, Fleet REST/abort, dashboard links,
+  sandbox annotation allowlist, and `503` problem responses; `GET /readyz`
+  reads policy readiness.
+
+### Fixed
+
+- Strict JSON decoding now rejects trailing tokens on strict request bodies.
+- Core no longer claims or implies Fleet placement on deploy: a non-empty
+  `target.cluster` on `POST /v1/workspaces/{workspace}/releases` is rejected
+  with `422 validation-failed` before project lookup, authz, audit,
+  Registry/Gate calls, or CR writes (create the AgentFleet separately);
+  absent/empty continues writing the AgentRelease in the project namespace.
+  Docs/OpenAPI/README/runbooks now state Core writes AgentReleases in `wp-*`
+  project namespaces, does not create AgentFleets or patch them for
+  placement/routing (its only AgentFleet patch is the key-scoped abort
+  annotation `agents.weftplane.io/fleet-abort` via
+  `POST /v1/workspaces/{workspace}/fleets/{name}:abort`, preserving existing
+  annotations), reads/aborts fleets only in
+  `CORE_FLEET_NAMESPACE`, preserves Fleet's opaque
+  `weftplane.io/release-namespace` annotation, and relies on Fleet to resolve
+  it there (absent → AgentFleet namespace; invalid DNS-1123 label → Fleet
+  fails closed and removes the marker).
+- Revoked-session lookups return `401` instead of 500; invalid UUID/path
+  identifiers are rejected with 400/404 before dependency calls; unknown
+  methods return 405 before auth where applicable; missing kube/Gate/Registry
+  dependencies map to documented 503 problems.
+- `?fields` projection rejects unknown fields with 400 instead of returning
+  `{}` and violating item schemas.
+- Workspace create/patch validate `quota` and `settings` JSON before storage:
+  non-objects, NUL escapes, and unpaired Unicode surrogates return `400`
+  instead of a Postgres jsonb `500`.
+- Idempotency replay preserves response `Content-Type`, including non-JSON
+  problem responses; inline publishes with `Idempotency-Key` no longer hit the
+  1 MiB idempotency cap.
+- Handler panics inside the idempotency wrapper release the claim using a
+  detached 5 s context before re-panicking, so a failed handler does not wedge
+  retries.
+- Webhook encryption is mandatory: empty `CORE_WEBHOOK_SECRET_KEY` fails
+  startup via `core.New`, handlers return `503 webhooks-unavailable`, and the
+  delivery worker marks jobs dead/logs instead of panicking on a missing
+  cipher.
+- `stagingRef` artifact names derive from the part of `artifactKey` after the
+  first `/` (falling back to session id); malformed test fixtures were fixed to
+  valid Gate names.
+- Whoami role binding references and subject spellings match OpenAPI; policy
+  enforcement probe and readiness behavior align with §7.9.
+- Chart NetworkPolicy default egress allowlist now includes `6443`
+  (Kubernetes API post-DNAT on Calico/Canal) and `8080` (Registry HTTP), so
+  Core can reach the API server and Registry on post-DNAT clusters.
+
 ## v1.0.9 (2026-12-27)
 
 Role bindings carry the workspace UUID, and Core's ClusterRole covers MCPArtifacts.
@@ -68,6 +365,27 @@ whoami is authn-only, as designed.
 
 Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.7`
 
+## v1.0.6 (2026-12-11)
+
+First-run provisioning, cluster lifecycle, and identity mappings.
+
+- First-run bootstrap login (`POST /v1/auth/bootstrap/session`) provisions the
+  admin user, `default` workspace and project, and workspace-scope `admin`
+  binding in the same transaction that burns the token; `provision: false`
+  keeps the platform-admin-only path, and a disabled bootstrap account rolls
+  the burn back on both paths.
+- Platform-admin cluster lifecycle: `GET`, `DELETE`, and
+  `POST /v1/clusters/{name}:rotate-token`; retire immediately revokes the
+  cluster's bootstrap tokens and cert through the revocation list.
+- Global Kubernetes identity mappings (`/v1/clusters/{name}/identity_mappings`)
+  with advisory-lock serialization; a principal mapped to a different user or
+  carrying an explicit deny row is refused with 409 until deleted.
+- Idempotency hardening: empty-body settle/replay, credential scrubbing at
+  rest, and bump-before-append lock ordering.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.6`
+(image tag `v1.0.6`).
+
 ## v1.0.5 (2026-12-10)
 
 §7.9 probe CA shape parity.
@@ -118,6 +436,19 @@ Install hardening: zero-manual-workaround third-party installs.
 
 Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.3`
 (image tag `v1.0.3`).
+
+## v1.0.2 (2026-12-07)
+
+Stable chart resource names regardless of release name.
+
+- `chart/values.yaml` now defaults `fullnameOverride` to `weftplane-core`, so
+  the Service, Deployment, and ServiceAccount render under that fixed name
+  for any Helm release name; cross-chart references (Gate `core.url`,
+  Console `core.url`, local bring-up scripts) hold without per-install
+  overrides.
+
+Install: `helm pull oci://ghcr.io/weftplane/weftplane-core --version 1.0.2`
+(image tag `v1.0.2`).
 
 ## v1.0.1 (2026-12-05)
 

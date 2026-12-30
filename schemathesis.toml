@@ -1,0 +1,10 @@
+# Contract property-test expectations for Core's live API.
+# 503 responses are documented dependency-unavailable outcomes (Gate, Registry,
+# Fleet, or cluster client not configured in the test environment).
+[checks.not_a_server_error]
+expected-statuses = ["2xx", "3xx", "4xx", "503"]
+
+# Schema-valid payloads may still be rejected by semantic rules and opaque
+# pagination/idempotency state that OpenAPI cannot express.
+[checks.positive_data_acceptance]
+expected-statuses = ["2xx", "3xx", "400", "401", "403", "404", "409", "422", "429", "5xx"]

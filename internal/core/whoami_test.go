@@ -77,7 +77,9 @@ func TestWhoamiAuthnOnly(t *testing.T) {
 				Scope       string  `json:"scope"`
 				WorkspaceID *string `json:"workspaceId"`
 				Workspace   *string `json:"workspace"`
-				Role        string  `json:"role"`
+				Role        struct {
+					Name string `json:"name"`
+				} `json:"role"`
 			} `json:"bindings"`
 		}
 		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
@@ -90,7 +92,7 @@ func TestWhoamiAuthnOnly(t *testing.T) {
 			t.Fatalf("bindings = %+v, want the workspace viewer binding", out.Bindings)
 		}
 		b := out.Bindings[0]
-		if b.Scope != "workspace" || b.Workspace == nil || *b.Workspace != ws.Name || b.Role != "viewer" {
+		if b.Scope != "workspace" || b.Workspace == nil || *b.Workspace != ws.Name || b.Role.Name != "viewer" {
 			t.Errorf("binding = %+v, want workspace %s viewer", b, ws.Name)
 		}
 		if b.WorkspaceID == nil || *b.WorkspaceID != ws.ID {

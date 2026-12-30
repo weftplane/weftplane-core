@@ -36,7 +36,7 @@ func (s *Server) releaseRoutes(mux routeRegistrar) {
 	mux.HandleFunc("PATCH /v1/workspaces/{workspace}/releases/{namespace}/{name}",
 		s.authenticated(s.idempotent(s.handleReleasePatch)))
 	mux.HandleFunc("DELETE /v1/workspaces/{workspace}/releases/{namespace}/{name}",
-		s.authenticated(s.handleReleaseDelete))
+		s.authenticated(s.idempotent(s.handleReleaseDelete)))
 	mux.HandleFunc("GET /v1/workspaces/{workspace}/releases/{namespace}/{name}/describe",
 		s.authenticated(s.handleReleaseDescribe))
 
@@ -359,6 +359,14 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if req.Target.Cluster != "" {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type:   "validation-failed",
+			Title:  "target.cluster routing is not supported by Core; create the AgentFleet separately",
+			Status: http.StatusUnprocessableEntity,
+		})
+		return
+	}
 	// C-3: a type=mcp deploy carries the caller-supplied MCPArtifactSpec,
 	// validated to the CRD's exact contract (the CEL mirror). The source
 	// block IS the pin, so the F4 digest/version/channel requirement does
@@ -399,6 +407,16 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.authorize(w, r, rbac.ActionReleaseWrite, releaseTarget(ws, proj, req.Name)) {
 		return
+	}
+	if _, gerr := s.gateway.GetRelease(r.Context(), proj.Namespace, req.Name); errors.Is(gerr, ErrCRNotFound) {
+		count, cerr := s.countWorkspaceReleases(r, ws.ID)
+		if cerr != nil {
+			internal(w, r)
+			return
+		}
+		if !s.checkQuota(w, r, &ws, int64(count), "maxReleases", "max_releases") {
+			return
+		}
 	}
 
 	// New AgentRelease writes refuse while Gate's validating
@@ -499,9 +517,10 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name: req.Name, Namespace: proj.Namespace,
 			Annotations: map[string]string{
-				kube.AnnDigest:  req.Artifact.Digest,
-				AnnArtifactType: req.Artifact.Type,
-				AnnArtifactName: req.Artifact.Name,
+				kube.AnnDigest:    req.Artifact.Digest,
+				AnnArtifactType:   req.Artifact.Type,
+				AnnArtifactName:   req.Artifact.Name,
+				kube.AnnWorkspace: ws.ID,
 			},
 		},
 		Spec: kube.AgentReleaseSpec{
@@ -573,7 +592,7 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 			pinMoved := existing.Spec.Artifact.Digest != req.Artifact.Digest ||
 				existing.Spec.Artifact.Repository != req.Artifact.Repository
 			if !pinMoved {
-				rel, err = s.upsertRelease(existing, req)
+				rel, err = s.upsertRelease(existing, req, ws.ID)
 				if err != nil {
 					s.completeAudit(r.Context(), audit, "failure", err)
 					if errors.Is(err, ErrHistoryBudgetExhausted) {
@@ -612,7 +631,7 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 			// new AgentRelease object, not an in-place spec mutation. Replace
 			// the CR under the same logical name after the advisory pre-check
 			// (a deny must not cost the caller the existing release).
-			rel, err = s.replaceRelease(existing, req)
+			rel, err = s.replaceRelease(existing, req, ws.ID)
 			if err != nil {
 				s.completeAudit(r.Context(), audit, "failure", err)
 				if errors.Is(err, ErrHistoryBudgetExhausted) {
@@ -666,6 +685,16 @@ func (s *Server) handleReleaseCreate(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventReleaseCreated, Subject: string(rel.UID), WorkspaceID: ws.ID,
+		Data: mustJSON(map[string]any{
+			"workspaceId": ws.ID, "workspace": ws.Name, "project": proj.Name,
+			"namespace": proj.Namespace, "name": rel.Name, "digest": rel.Spec.Artifact.Digest,
+			"repository": rel.Spec.Artifact.Repository, "version": rel.Spec.Artifact.Version,
+			"artifactType": req.Artifact.Type, "artifactName": req.Artifact.Name,
+			"revision": rel.Status.Revision, "parked": pc.parked,
+		}),
+	})
 	if pc.parked {
 		// §6.4 park seam: the CR holds the desired state; the 202 names the
 		// pending decision. Resume is Gate's controller flipping the policy
@@ -707,8 +736,8 @@ type artifactHistoryEntry struct {
 // spec has no history field). The fetched object's metadata (UID, labels,
 // resourceVersion) is preserved — the Update's optimistic-concurrency
 // precondition — and Status stays operator-owned (subresource).
-func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest) (*kube.AgentRelease, error) {
-	hist, err := buildHistory(existing, req)
+func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest, workspaceID string) (*kube.AgentRelease, error) {
+	hist, err := buildHistory(existing, req, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -746,6 +775,7 @@ func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest) (
 	existing.Annotations[AnnArtifactType] = req.Artifact.Type
 	existing.Annotations[AnnArtifactName] = req.Artifact.Name
 	existing.Annotations[AnnArtifactHistory] = hist
+	existing.Annotations[kube.AnnWorkspace] = workspaceID
 	return existing, nil
 }
 
@@ -760,7 +790,7 @@ func (s *Server) upsertRelease(existing *kube.AgentRelease, req deployRequest) (
 // rest of the object leaves; a newest entry that cannot fit even alone
 // refuses the deploy — nothing pruned, nothing written — instead of
 // stranding the release behind a permanent 500.
-func buildHistory(existing *kube.AgentRelease, req deployRequest) (string, error) {
+func buildHistory(existing *kube.AgentRelease, req deployRequest, workspaceID string) (string, error) {
 	entry := artifactHistoryEntry{
 		Digest:     existing.Spec.Artifact.Digest,
 		Repository: existing.Spec.Artifact.Repository,
@@ -780,10 +810,11 @@ func buildHistory(existing *kube.AgentRelease, req deployRequest) (string, error
 	others := len(AnnArtifactHistory) + len(kube.AnnDecisionID) +
 		len(kube.AnnDigest) + len(req.Artifact.Digest) +
 		len(AnnArtifactType) + len(req.Artifact.Type) +
-		len(AnnArtifactName) + len(req.Artifact.Name)
+		len(AnnArtifactName) + len(req.Artifact.Name) +
+		len(kube.AnnWorkspace) + len(workspaceID)
 	for k, v := range existing.Annotations {
 		switch k {
-		case AnnArtifactHistory, kube.AnnDigest, AnnArtifactType, AnnArtifactName:
+		case AnnArtifactHistory, kube.AnnDigest, AnnArtifactType, AnnArtifactName, kube.AnnWorkspace:
 		default:
 			others += len(k) + len(v)
 		}
@@ -808,8 +839,8 @@ func buildHistory(existing *kube.AgentRelease, req deployRequest) (string, error
 // the Core-owned history annotation. The new object is a CREATE from
 // admission's point of view, so the require-approval verdict binds a fresh
 // generation (the old approval cannot cover different bytes).
-func (s *Server) replaceRelease(existing *kube.AgentRelease, req deployRequest) (*kube.AgentRelease, error) {
-	hist, err := buildHistory(existing, req)
+func (s *Server) replaceRelease(existing *kube.AgentRelease, req deployRequest, workspaceID string) (*kube.AgentRelease, error) {
+	hist, err := buildHistory(existing, req, workspaceID)
 	if err != nil {
 		return nil, err
 	}
@@ -827,6 +858,7 @@ func (s *Server) replaceRelease(existing *kube.AgentRelease, req deployRequest) 
 	ann[AnnArtifactType] = req.Artifact.Type
 	ann[AnnArtifactName] = req.Artifact.Name
 	ann[AnnArtifactHistory] = hist
+	ann[kube.AnnWorkspace] = workspaceID
 	rel := &kube.AgentRelease{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: req.Name, Namespace: existing.Namespace,
@@ -1167,23 +1199,56 @@ func (s *Server) handleReleaseList(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionReleaseRead, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
-	namespaces, err := s.st.ListProjectNamespaces(r.Context(), ws.ID)
-	if err != nil {
-		internal(w, r)
+	field, desc, ok := parseListSort(w, r, "id", "name", "namespace", "project", "workspace", "revision", "createdAt")
+	if !ok {
 		return
 	}
-	items := []json.RawMessage{}
-	for _, ns := range namespaces {
-		rels, err := s.gateway.ListReleases(r.Context(), ns)
+	if field == "" {
+		field, desc = "createdAt", true
+	}
+	projs, _, err := listAllPages(r.Context(), func(ctx context.Context, cur string, lim int) ([]store.Project, string, int, error) {
+		return s.st.ListProjects(ctx, ws.ID, cur, lim)
+	})
+	if err != nil {
+		writeListError(w, r, err)
+		return
+	}
+	all := []map[string]any{}
+	for _, proj := range projs {
+		rels, err := s.gateway.ListReleases(r.Context(), proj.Namespace)
 		if err != nil {
 			s.writeProblemKube(w, r, err)
 			return
 		}
 		for i := range rels {
-			items = append(items, mustJSON(renderRelease(&rels[i], ws.Name, ns, nil)))
+			all = append(all, renderRelease(&rels[i], ws.Name, proj.Name, nil))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})
+	cursor, limit := listPageParams(r)
+	page, next, total, err := sortAndPageByField(all, cursor, limit, desc, field)
+	if err != nil {
+		writeListError(w, r, err)
+		return
+	}
+	writeList(w, r, page, next, total,
+		"id", "name", "namespace", "workspace", "project", "artifact", "runtime",
+		"revision", "resourceVersion", "history", "conditions", "createdAt")
+}
+
+func (s *Server) countWorkspaceReleases(r *http.Request, workspaceID string) (int, error) {
+	nsList, err := s.st.ListProjectNamespaces(r.Context(), workspaceID)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, ns := range nsList {
+		rels, err := s.gateway.ListReleases(r.Context(), ns)
+		if err != nil {
+			return 0, err
+		}
+		total += len(rels)
+	}
+	return total, nil
 }
 
 func (s *Server) handleReleaseGet(w http.ResponseWriter, r *http.Request) {
@@ -1474,12 +1539,19 @@ func (s *Server) handleDefinitionList(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionReleaseRead, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
+	field, desc, ok := parseListSort(w, r, "name", "namespace", "workspace", "resourceVersion", "createdAt")
+	if !ok {
+		return
+	}
+	if field == "" {
+		field, desc = "createdAt", true
+	}
 	namespaces, err := s.st.ListProjectNamespaces(r.Context(), ws.ID)
 	if err != nil {
 		internal(w, r)
 		return
 	}
-	items := []json.RawMessage{}
+	all := []map[string]any{}
 	for _, ns := range namespaces {
 		defs, err := s.gateway.ListAgentDefinitions(r.Context(), ns)
 		if err != nil {
@@ -1487,10 +1559,17 @@ func (s *Server) handleDefinitionList(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for i := range defs {
-			items = append(items, mustJSON(renderDefinition(&defs[i], ws.Name)))
+			all = append(all, renderDefinition(&defs[i], ws.Name))
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})
+	cursor, limit := listPageParams(r)
+	page, next, total, err := sortAndPageByField(all, cursor, limit, desc, field)
+	if err != nil {
+		writeListError(w, r, err)
+		return
+	}
+	writeList(w, r, page, next, total,
+		"name", "namespace", "workspace", "spec", "resourceVersion", "createdAt")
 }
 
 func (s *Server) handleDefinitionGet(w http.ResponseWriter, r *http.Request) {

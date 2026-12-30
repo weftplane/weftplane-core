@@ -21,7 +21,7 @@ func TestClusterCreatePAOnly(t *testing.T) {
 	f := newIAMFixture(t, nil)
 	ctx := context.Background()
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"prod-west","labels":{"env":"prod"}}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"prod-west","labels":{"env":"prod"}}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -44,21 +44,21 @@ func TestClusterCreatePAOnly(t *testing.T) {
 	}
 
 	// Workspace-scope admin is not a PA: denied on this surface.
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"nope"}`, f.admin); w.Code != http.StatusForbidden {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"nope"}`, f.admin); w.Code != http.StatusForbidden {
 		t.Errorf("ws admin register = %d, want 403", w.Code)
 	}
 	// No principal at all → 401.
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"nope"}`, ""); w.Code != http.StatusUnauthorized {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"nope"}`, ""); w.Code != http.StatusUnauthorized {
 		t.Errorf("unauthenticated register = %d, want 401", w.Code)
 	}
 
 	// Names are unique: the retry after a lost response is a 409, not a
 	// second token.
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"prod-west"}`, f.pa); w.Code != http.StatusConflict {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"prod-west"}`, f.pa); w.Code != http.StatusConflict {
 		t.Errorf("dup register = %d, want 409", w.Code)
 	}
 
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":""}`, f.pa); w.Code != http.StatusBadRequest {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":""}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("blank name = %d, want 400", w.Code)
 	}
 	// ':' would collide with the /v1/clusters/{name}:rotate-token suffix and
@@ -66,19 +66,19 @@ func TestClusterCreatePAOnly(t *testing.T) {
 	// delimiters (a name containing them is accepted yet unroutable);
 	// control characters are unsafe everywhere.
 	for _, bad := range []string{"x:rotate-token", "foo/bar", "x%2Fy", "x?y", "x#y", "bad\u0001name"} {
-		if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+bad+`"}`, f.pa); w.Code != http.StatusBadRequest {
+		if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+bad+`"}`, f.pa); w.Code != http.StatusBadRequest {
 			t.Errorf("name %q = %d, want 400", bad, w.Code)
 		}
 	}
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x/../y"}`, f.pa); w.Code != http.StatusBadRequest {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"x/../y"}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("path-traversal name = %d, want 400", w.Code)
 	}
-	if w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"x","labels":[]}`, f.pa); w.Code != http.StatusBadRequest {
+	if w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"x","labels":[]}`, f.pa); w.Code != http.StatusBadRequest {
 		t.Errorf("non-object labels = %d, want 400", w.Code)
 	}
 
 	// labels: null registers with the '{}' coalesce.
-	w = iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"null-labels","labels":null}`, f.pa)
+	w = iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"null-labels","labels":null}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("null labels: %d %s", w.Code, w.Body.String())
 	}
@@ -140,7 +140,7 @@ func TestClusterGetPAOnly(t *testing.T) {
 	f := newIAMFixture(t, nil)
 	name := uniqueName("get-cl")
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`","labels":{"env":"prod"}}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+name+`","labels":{"env":"prod"}}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -180,7 +180,7 @@ func TestClusterDeleteIdempotent(t *testing.T) {
 	ctx := context.Background()
 	name := uniqueName("del-cl")
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+name+`"}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -248,7 +248,7 @@ func TestClusterRotateToken(t *testing.T) {
 	ctx := context.Background()
 	name := uniqueName("rot-cl")
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+name+`"}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -441,7 +441,7 @@ func TestClusterRotateMalformedNoSideEffects(t *testing.T) {
 	ctx := context.Background()
 	name := uniqueName("rot-mal")
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+name+`"}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}
@@ -532,7 +532,7 @@ func TestClusterRotateTokenReplayOmitsToken(t *testing.T) {
 	ctx := context.Background()
 	name := uniqueName("rot-idem")
 
-	w := iamDo(f, t, http.MethodPost, "/v1/clusters", `{"name":"`+name+`"}`, f.pa)
+	w := iamDo(f, t, http.MethodPost, "/v1/clusters?workspace="+f.ws.Name, `{"name":"`+name+`"}`, f.pa)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("register: %d %s", w.Code, w.Body.String())
 	}

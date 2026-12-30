@@ -1,8 +1,9 @@
 package main
 
-// Maintenance loops (design-core §3.3 + §5.6 rule 6): the shard-ring
-// lease refresh and the hourly GC pass (acked desired-state rows past
-// retention + lapsed replica leases, pruned in the same pass).
+// Maintenance loops (design-core §3.3 + §5.5 + §5.6 rule 6): the shard-ring
+// lease refresh, the hourly GC pass (acked desired-state rows past retention
+// + lapsed replica leases, pruned in the same pass), and the workspace
+// finalize job (soft-deleted workspaces past the 7-day grace).
 
 import (
 	"context"
@@ -41,7 +42,7 @@ func desiredStateKeepDays() time.Duration {
 // upsert runs before the first tick); loop failures warn and retry —
 // maintenance is availability, not correctness (the store methods are
 // idempotent, and a lapsed lease only means the replica left the ring).
-func runMaintenance(ctx context.Context, st *store.Store, log *slog.Logger) {
+func runMaintenance(ctx context.Context, st *store.Store, log *slog.Logger, finalize func(context.Context), finalizeEvery time.Duration) {
 	replicaID, err := os.Hostname()
 	if err != nil || replicaID == "" {
 		replicaID = "core-unknown-host" // lease identity must exist; hostname is the pod name in-cluster
@@ -59,6 +60,11 @@ func runMaintenance(ctx context.Context, st *store.Store, log *slog.Logger) {
 	defer lease.Stop()
 	gc := time.NewTicker(gcInterval)
 	defer gc.Stop()
+	if finalizeEvery <= 0 {
+		finalizeEvery = time.Hour
+	}
+	finalizeTick := time.NewTicker(finalizeEvery)
+	defer finalizeTick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -72,6 +78,10 @@ func runMaintenance(ctx context.Context, st *store.Store, log *slog.Logger) {
 			} else if leaseFailing {
 				log.Info("lease refresh recovered", "replica", replicaID)
 				leaseFailing = false
+			}
+		case <-finalizeTick.C:
+			if finalize != nil {
+				finalize(ctx)
 			}
 		case <-gc.C:
 			keep := desiredStateKeepDays()

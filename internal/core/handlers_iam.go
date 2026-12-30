@@ -9,6 +9,7 @@ package core
 // first DELETEs in the codebase to do so, an intentional §5.1 upgrade.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -23,9 +24,9 @@ import (
 )
 
 // iamRoutes registers the §5.2 surface. Reads are ≥viewer on the resolved
-// workspace/project (auditor excluded — no project.read); writes are
-// iam.write; token ops are admin-only per spec (the mint/list/revoke are
-// secrets-adjacent).
+// workspace/project (auditor excluded — no project.read); project mutations
+// are project.create; other IAM writes are iam.write; token ops are
+// admin-only per spec (the mint/list/revoke are secrets-adjacent).
 func (s *Server) iamRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /v1/workspaces/{workspace}/projects", s.authenticated(s.handleProjectList))
 	mux.HandleFunc("POST /v1/workspaces/{workspace}/projects", s.authenticated(s.idempotent(s.handleProjectCreate)))
@@ -169,14 +170,19 @@ type projectJSON struct {
 	ID          string `json:"id"`
 	WorkspaceID string `json:"workspaceId"`
 	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
 	Namespace   string `json:"namespace"`
 	Status      string `json:"status"`
 	CreatedAt   string `json:"createdAt"`
 }
 
 func renderProject(p store.Project) projectJSON {
+	dn := p.DisplayName
+	if dn == "" {
+		dn = p.Name
+	}
 	return projectJSON{
-		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name,
+		ID: p.ID, WorkspaceID: p.WorkspaceID, Name: p.Name, DisplayName: dn,
 		Namespace: p.Namespace, Status: p.Status,
 		CreatedAt: p.CreatedAt.UTC().Format(timeRFC3339),
 	}
@@ -190,12 +196,43 @@ func (s *Server) handleProjectList(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionProjectRead, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
-	items, next, total, err := s.st.ListProjects(r.Context(), ws.ID, r.URL.Query().Get("cursor"), queryInt(r, "limit"))
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "name", "displayName", "status", "createdAt")
+	if !ok {
+		return
+	}
+	if sortField != "" {
+		all, _, err := listAllPages(r.Context(), func(ctx context.Context, cur string, lim int) ([]projectJSON, string, int, error) {
+			ps, next, total, err := s.st.ListProjects(ctx, ws.ID, cur, lim)
+			if err != nil {
+				return nil, "", 0, err
+			}
+			out := make([]projectJSON, 0, len(ps))
+			for _, p := range ps {
+				out = append(out, renderProject(p))
+			}
+			return out, next, total, nil
+		})
+		if err != nil {
+			writeListError(w, r, err)
+			return
+		}
+		page, next, total, err := sortAndPageByField(all, cursor, limit, desc, sortField)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidCursor) {
+				invalidCursorProblem(w, r)
+				return
+			}
+			internal(w, r)
+			return
+		}
+		writeList(w, r, page, next, total)
+		return
+	}
+	items, next, total, err := s.st.ListProjects(r.Context(), ws.ID, cursor, limit)
 	if err != nil {
 		if errors.Is(err, store.ErrInvalidCursor) {
-			httpx.WriteProblem(w, r, httpx.Problem{
-				Type: "invalid-cursor", Title: "Invalid page cursor", Status: http.StatusBadRequest,
-			})
+			invalidCursorProblem(w, r)
 			return
 		}
 		internal(w, r)
@@ -205,11 +242,7 @@ func (s *Server) handleProjectList(w http.ResponseWriter, r *http.Request) {
 	for _, p := range items {
 		out = append(out, renderProject(p))
 	}
-	var cursor any
-	if next != "" {
-		cursor = next
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": cursor, "totalEstimate": total})
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
@@ -217,14 +250,15 @@ func (s *Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.authorize(w, r, rbac.ActionIAMWrite, rbac.Target{WorkspaceID: ws.ID}) {
+	if !s.authorize(w, r, rbac.ActionProjectCreate, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
 	p, _ := principalOf(r)
 	var req struct {
-		Name string `json:"name"`
+		Name        string `json:"name"`
+		DisplayName string `json:"displayName"`
 	}
-	if err := decodeJSON(r, &req); err != nil || !validName(req.Name) {
+	if err := decodeJSON(r, &req); err != nil || !validName(req.Name) || len(req.DisplayName) > 128 {
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type: "validation-failed", Title: "Invalid project", Status: http.StatusBadRequest,
 		})
@@ -246,7 +280,7 @@ func (s *Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	audit := &store.AuditEntry{ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r)}
-	proj, err := s.st.CreateProject(r.Context(), ws.ID, ws.Name, req.Name, audit)
+	proj, err := s.st.CreateProjectWithDisplayName(r.Context(), ws.ID, ws.Name, req.Name, req.DisplayName, audit)
 	if err != nil {
 		s.completeAudit(r.Context(), audit, "failure", err)
 		if isUniqueViolation(err) {
@@ -261,6 +295,13 @@ func (s *Server) handleProjectCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.completeAudit(r.Context(), audit, "success", nil)
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventProjectCreated, Subject: proj.ID, WorkspaceID: ws.ID,
+		Data: mustJSON(map[string]any{
+			"projectId": proj.ID, "workspaceId": ws.ID, "name": proj.Name,
+			"displayName": proj.DisplayName, "namespace": proj.Namespace,
+		}),
+	})
 	writeJSON(w, http.StatusCreated, renderProject(proj))
 }
 
@@ -288,30 +329,43 @@ func (s *Server) handleProjectPatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.authorize(w, r, rbac.ActionIAMWrite, rbac.Target{WorkspaceID: ws.ID, ProjectID: proj.ID}) {
+	if !s.authorize(w, r, rbac.ActionProjectCreate, rbac.Target{WorkspaceID: ws.ID, ProjectID: proj.ID}) {
 		return
 	}
 	p, _ := principalOf(r)
 	var req struct {
-		Status string `json:"status"`
+		DisplayName *string `json:"displayName"`
+		Status      *string `json:"status"`
 	}
-	// Ruling (a): the zero-migration body is {status} — displayName is
-	// spec-deferred (migration-0010-if-ever).
 	if err := decodeJSON(r, &req); err != nil {
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type: "validation-failed", Title: "Invalid project patch", Status: http.StatusBadRequest,
 		})
 		return
 	}
-	if req.Status != "active" && req.Status != "suspended" {
+	if req.Status != nil && *req.Status != "active" && *req.Status != "suspended" {
 		httpx.WriteProblem(w, r, httpx.Problem{
 			Type: "validation-failed", Title: "status must be active or suspended",
 			Status: http.StatusUnprocessableEntity,
 		})
 		return
 	}
+	if req.DisplayName != nil && (strings.TrimSpace(*req.DisplayName) == "" || len(*req.DisplayName) > 128) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "displayName must be 1..128 characters",
+			Status: http.StatusUnprocessableEntity,
+		})
+		return
+	}
+	if req.Status == nil && req.DisplayName == nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "At least one of displayName or status is required",
+			Status: http.StatusUnprocessableEntity,
+		})
+		return
+	}
 	audit := &store.AuditEntry{ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r)}
-	updated, err := s.st.PatchProjectStatus(r.Context(), ws.ID, proj.Name, req.Status, audit)
+	updated, err := s.st.PatchProject(r.Context(), ws.ID, proj.Name, req.DisplayName, req.Status, audit)
 	if err != nil {
 		s.completeAudit(r.Context(), audit, "failure", err)
 		internal(w, r)
@@ -330,7 +384,7 @@ func (s *Server) handleProjectDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.authorize(w, r, rbac.ActionIAMWrite, rbac.Target{WorkspaceID: ws.ID, ProjectID: proj.ID}) {
+	if !s.authorize(w, r, rbac.ActionProjectCreate, rbac.Target{WorkspaceID: ws.ID, ProjectID: proj.ID}) {
 		return
 	}
 	p, _ := principalOf(r)
@@ -620,26 +674,7 @@ func (s *Server) handleProjectBindingList(w http.ResponseWriter, r *http.Request
 		return
 	}
 	// Project-anchored bindings live under both project and resource scopes.
-	items, next, total, err := s.st.ListBindingsByScope(r.Context(), "project-resource", ws.ID, proj.ID, r.URL.Query().Get("cursor"), queryInt(r, "limit"))
-	if err != nil {
-		if errors.Is(err, store.ErrInvalidCursor) {
-			httpx.WriteProblem(w, r, httpx.Problem{
-				Type: "invalid-cursor", Title: "Invalid page cursor", Status: http.StatusBadRequest,
-			})
-			return
-		}
-		internal(w, r)
-		return
-	}
-	out := make([]roleBindingJSON, 0, len(items))
-	for _, b := range items {
-		out = append(out, renderRoleBinding(b))
-	}
-	var cursor any
-	if next != "" {
-		cursor = next
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": cursor, "totalEstimate": total})
+	handleBindingList(s, w, r, "project-resource", ws.ID, proj.ID)
 }
 
 func (s *Server) handleProjectBindingCreate(w http.ResponseWriter, r *http.Request) {
@@ -782,16 +817,20 @@ func (s *Server) handleCustomRoleList(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionProjectRead, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
-	roles, err := s.st.ListCustomRoles(r.Context(), ws.ID, queryInt(r, "limit"))
-	if err != nil {
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "name", "version", "createdAt")
+	if !ok {
 		return
 	}
-	out := make([]customRoleJSON, 0, len(roles))
-	for _, cr := range roles {
-		out = append(out, renderCustomRole(cr))
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.CustomRole, string, int, error) {
+			return s.st.ListCustomRolesPage(ctx, ws.ID, cur, lim)
+		}, renderCustomRole)
+	if err != nil {
+		writeListError(w, r, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": nil, "totalEstimate": len(out)})
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleCustomRoleCreate(w http.ResponseWriter, r *http.Request) {
@@ -973,26 +1012,20 @@ func renderUser(u store.User) userJSON {
 }
 
 func (s *Server) handleUserList(w http.ResponseWriter, r *http.Request) {
-	items, next, total, err := s.st.ListUsers(r.Context(), r.URL.Query().Get("cursor"), queryInt(r, "limit"))
-	if err != nil {
-		if errors.Is(err, store.ErrInvalidCursor) {
-			httpx.WriteProblem(w, r, httpx.Problem{
-				Type: "invalid-cursor", Title: "Invalid page cursor", Status: http.StatusBadRequest,
-			})
-			return
-		}
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "issuer", "subject", "email", "displayName", "status", "createdAt", "lastLoginAt")
+	if !ok {
 		return
 	}
-	out := make([]userJSON, 0, len(items))
-	for _, u := range items {
-		out = append(out, renderUser(u))
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.User, string, int, error) {
+			return s.st.ListUsers(ctx, cur, lim)
+		}, renderUser)
+	if err != nil {
+		writeListError(w, r, err)
+		return
 	}
-	var cursor any
-	if next != "" {
-		cursor = next
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": cursor, "totalEstimate": total})
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleUserPatch(w http.ResponseWriter, r *http.Request) {
@@ -1054,16 +1087,20 @@ func renderGroup(g store.Group) groupJSON {
 }
 
 func (s *Server) handleGroupList(w http.ResponseWriter, r *http.Request) {
-	groups, err := s.st.ListGroups(r.Context(), queryInt(r, "limit"))
-	if err != nil {
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "source", "name", "createdAt")
+	if !ok {
 		return
 	}
-	out := make([]groupJSON, 0, len(groups))
-	for _, g := range groups {
-		out = append(out, renderGroup(g))
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.Group, string, int, error) {
+			return s.st.ListGroupsPage(ctx, cur, lim)
+		}, renderGroup)
+	if err != nil {
+		writeListError(w, r, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": nil, "totalEstimate": len(out)})
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleGroupCreate(w http.ResponseWriter, r *http.Request) {
@@ -1197,16 +1234,20 @@ func (s *Server) handleServiceAccountList(w http.ResponseWriter, r *http.Request
 	if !s.authorize(w, r, rbac.ActionProjectRead, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
-	sas, err := s.st.ListServiceAccounts(r.Context(), ws.ID, queryInt(r, "limit"))
-	if err != nil {
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "name", "status", "createdAt", "lastUsedAt")
+	if !ok {
 		return
 	}
-	out := make([]serviceAccountJSON, 0, len(sas))
-	for _, sa := range sas {
-		out = append(out, renderServiceAccount(sa))
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.ServiceAccount, string, int, error) {
+			return s.st.ListServiceAccountsPage(ctx, ws.ID, cur, lim)
+		}, renderServiceAccount)
+	if err != nil {
+		writeListError(w, r, err)
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": nil, "totalEstimate": len(out)})
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleServiceAccountCreate(w http.ResponseWriter, r *http.Request) {
@@ -1433,13 +1474,12 @@ func (s *Server) handleTokenList(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionIAMWrite, rbac.Target{WorkspaceID: ws.ID}) {
 		return
 	}
-	tokens, err := s.st.ListSATokens(r.Context(), sa.ID, queryInt(r, "limit"))
-	if err != nil {
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "name", "tokenPrefix", "expiresAt", "createdAt", "lastUsedAt")
+	if !ok {
 		return
 	}
-	out := make([]apiTokenJSON, 0, len(tokens))
-	for _, tk := range tokens {
+	render := func(tk store.SATokenRow) apiTokenJSON {
 		item := apiTokenJSON{
 			ID: tk.ID, Name: tk.Name, TokenPrefix: tk.TokenPrefix,
 			ExpiresAt: tk.ExpiresAt.UTC().Format(timeRFC3339),
@@ -1448,9 +1488,17 @@ func (s *Server) handleTokenList(w http.ResponseWriter, r *http.Request) {
 		if tk.LastUsedAt != nil {
 			item.LastUsedAt = tk.LastUsedAt.UTC().Format(timeRFC3339)
 		}
-		out = append(out, item)
+		return item
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": nil, "totalEstimate": len(out)})
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.SATokenRow, string, int, error) {
+			return s.st.ListSATokensPage(ctx, sa.ID, cur, lim)
+		}, render)
+	if err != nil {
+		writeListError(w, r, err)
+		return
+	}
+	writeList(w, r, out, next, total)
 }
 
 func (s *Server) handleTokenDelete(w http.ResponseWriter, r *http.Request) {
@@ -1498,24 +1546,18 @@ func (s *Server) handleTokenDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleBindingList(s *Server, w http.ResponseWriter, r *http.Request, scope, wsID, projectID string) {
-	items, next, total, err := s.st.ListBindingsByScope(r.Context(), scope, wsID, projectID, r.URL.Query().Get("cursor"), queryInt(r, "limit"))
-	if err != nil {
-		if errors.Is(err, store.ErrInvalidCursor) {
-			httpx.WriteProblem(w, r, httpx.Problem{
-				Type: "invalid-cursor", Title: "Invalid page cursor", Status: http.StatusBadRequest,
-			})
-			return
-		}
-		internal(w, r)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "scope", "workspace", "project", "resource", "createdAt")
+	if !ok {
 		return
 	}
-	out := make([]roleBindingJSON, 0, len(items))
-	for _, b := range items {
-		out = append(out, renderRoleBinding(b))
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.RoleBindingRow, string, int, error) {
+			return s.st.ListBindingsByScope(ctx, scope, wsID, projectID, cur, lim)
+		}, renderRoleBinding)
+	if err != nil {
+		writeListError(w, r, err)
+		return
 	}
-	var cursor any
-	if next != "" {
-		cursor = next
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": out, "nextCursor": cursor, "totalEstimate": total})
+	writeList(w, r, out, next, total)
 }

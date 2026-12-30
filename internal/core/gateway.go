@@ -2,11 +2,14 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
@@ -339,6 +342,59 @@ func (g *Gateway) PatchAgentDefinition(ctx context.Context, namespace, name stri
 		return nil, mapGatewayErr(err)
 	}
 	return d, nil
+}
+
+// GetAgentFleet reads one AgentFleet CR in the configured Fleet namespace.
+func (g *Gateway) GetAgentFleet(ctx context.Context, namespace, name string) (*agentsv1alpha1.AgentFleet, error) {
+	if g == nil || g.cl == nil {
+		return nil, ErrNoKube
+	}
+	fleet := &agentsv1alpha1.AgentFleet{}
+	fleet.TypeMeta = metav1.TypeMeta{APIVersion: agentsAPIVersion, Kind: "AgentFleet"}
+	if err := g.cl.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, fleet); err != nil {
+		return nil, mapGatewayErr(err)
+	}
+	return fleet, nil
+}
+
+// ListAgentFleets returns the AgentFleet CRs in the configured Fleet namespace.
+func (g *Gateway) ListAgentFleets(ctx context.Context, namespace string) ([]agentsv1alpha1.AgentFleet, error) {
+	if g == nil || g.cl == nil {
+		return nil, ErrNoKube
+	}
+	list := &agentsv1alpha1.AgentFleetList{}
+	list.TypeMeta = metav1.TypeMeta{APIVersion: agentsAPIVersion, Kind: "AgentFleetList"}
+	if err := g.cl.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil, mapGatewayErr(err)
+	}
+	return list.Items, nil
+}
+
+// AbortAgentFleet reads the current generation and stamps the abort
+// annotation with a key-scoped JSON merge patch, preserving concurrently
+// patched metadata such as Fleet's workspace marker. Apiserver conflicts
+// still map to ErrCRConflict (409).
+func (g *Gateway) AbortAgentFleet(ctx context.Context, namespace, name string, rollback bool) (*agentsv1alpha1.AgentFleet, error) {
+	fleet, err := g.GetAgentFleet(ctx, namespace, name)
+	if err != nil {
+		return nil, err
+	}
+	value := strconv.FormatInt(fleet.Generation, 10)
+	if rollback {
+		value += ":rollback"
+	}
+	patchBody, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{kube.AnnFleetAbort: value},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := g.cl.Patch(ctx, fleet, client.RawPatch(types.MergePatchType, patchBody)); err != nil {
+		return nil, mapGatewayErr(err)
+	}
+	return fleet, nil
 }
 
 func mapGatewayErr(err error) error {

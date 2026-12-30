@@ -8,6 +8,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // GateEvent is one validated CloudEvents envelope from Gate.
@@ -24,6 +26,19 @@ type GateEvent struct {
 // IngestGateEvent persists one event; inserted is false when the id was
 // already recorded (idempotent redelivery).
 func (s *Store) IngestGateEvent(ctx context.Context, e *GateEvent) (bool, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	inserted, err := ingestGateEventTx(ctx, tx, e)
+	if err != nil {
+		return false, err
+	}
+	return inserted, tx.Commit(ctx)
+}
+
+func ingestGateEventTx(ctx context.Context, tx pgx.Tx, e *GateEvent) (bool, error) {
 	var ts time.Time
 	if e.Time == "" {
 		ts = time.Now()
@@ -34,7 +49,7 @@ func (s *Store) IngestGateEvent(ctx context.Context, e *GateEvent) (bool, error)
 		}
 		ts = t
 	}
-	tag, err := s.Pool.Exec(ctx, `
+	tag, err := tx.Exec(ctx, `
 		insert into events.gate_events (id, event_type, source, dataschema, weft_event_version, event_time, data)
 		values ($1, $2, $3, nullif($4, ''), nullif($5, ''), $6, $7)
 		on conflict (source, id) do nothing`,
@@ -43,4 +58,29 @@ func (s *Store) IngestGateEvent(ctx context.Context, e *GateEvent) (bool, error)
 		return false, err
 	}
 	return tag.RowsAffected() == 1, nil
+}
+
+// IngestGateEventWithMirror records the Gate ingress row and its mirrored
+// Core event in one transaction. A mirror failure rolls the ingress row back
+// so Gate's at-least-once retry can deliver both; inserted is false for a
+// duplicate Gate envelope (already mirrored by the original delivery).
+func (s *Store) IngestGateEventWithMirror(ctx context.Context, e *GateEvent, mirror Event) (bool, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	inserted, err := ingestGateEventTx(ctx, tx, e)
+	if err != nil {
+		return false, err
+	}
+	if inserted {
+		if _, err := EmitEventTx(ctx, tx, mirror); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return inserted, nil
 }

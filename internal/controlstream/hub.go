@@ -27,6 +27,7 @@ import (
 
 	v1 "github.com/weftplane/weftplane-core/internal/controlstream/controlstreamv1"
 	"github.com/weftplane/weftplane-core/internal/controlstream/controlstreamv1/controlstreamv1connect"
+	"github.com/weftplane/weftplane-core/internal/metrics"
 	"github.com/weftplane/weftplane-core/internal/store"
 )
 
@@ -45,8 +46,7 @@ const (
 	// (design-core.md §5.7).
 	logBufferBytes = 256 * 1024
 	// logChunkCap is the ruled §5.6 LogChunk payload cap: the hub skips
-	// larger chunks so the resume-buffer bound always holds (the
-	// agent-side cap lands with the fleet lane's stream work).
+	// larger chunks so the resume-buffer bound always holds.
 	logChunkCap = 256 * 1024
 	// replayBatch bounds one refill page (cursor-paged replay — the
 	// hub never re-SELECTs the whole unacked backlog).
@@ -79,32 +79,57 @@ func newDuration(d time.Duration) *atomic.Int64 {
 }
 
 // StatusSink receives agent condition fan-in (§6.6 step 6: Core is the
-// sole .status writer). The AgentFleet-backed implementation lands with
-// the fleet CRD; until then the hub records statuses only.
+// sole .status writer; FleetStatusSink relays to Fleet's StatusIngest).
 type StatusSink interface {
 	ReportStatus(ctx context.Context, clusterID string, rep *v1.StatusReport) error
 }
 
 // Hub implements weftplane.controlstream.v1.ControlStream.
 type Hub struct {
-	st          *store.Store
-	ca          *AgentCA
-	log         *slog.Logger
-	hubEndpoint string
-	status      StatusSink
+	st            *store.Store
+	ca            *AgentCA
+	log           *slog.Logger
+	hubEndpoint   string
+	status        StatusSink
+	auditVerifier AuditForwardVerifier
 
 	mu   sync.Mutex
 	ring map[string]*logRing
 }
 
+// AuditForwardVerifier re-verifies a per-cluster Gate decision frame
+// before the hub appends it to the management audit chain (§5.8). The
+// management-Gate profile injects the semantic verifier via
+// SetAuditForwardVerifier; with no verifier configured frames are refused
+// fail-closed, never appended as verified.
+type AuditForwardVerifier interface {
+	VerifyAuditForward(ctx context.Context, clusterID string, frame []byte, bundleHash string) error
+}
+
 // NewHub wires the hub. A nil ca disables Register (fail closed at the
-// method); a nil status sink drops condition fan-in until the fleet CRD
-// exists.
+// method); a nil status sink drops condition fan-in.
 func NewHub(st *store.Store, ca *AgentCA, log *slog.Logger, hubEndpoint string, status StatusSink) *Hub {
 	if log == nil {
 		log = slog.Default()
 	}
 	return &Hub{st: st, ca: ca, log: log, hubEndpoint: hubEndpoint, status: status, ring: map[string]*logRing{}}
+}
+
+// SetAuditForwardVerifier injects the management-chain re-verifier.
+func (h *Hub) SetAuditForwardVerifier(v AuditForwardVerifier) {
+	h.auditVerifier = v
+}
+
+func (h *Hub) refreshMetrics() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	connected, lag, err := h.st.HubConnectionStats(ctx)
+	if err != nil {
+		h.log.Warn("hub metrics refresh failed", "err", err)
+		return
+	}
+	metrics.HubConnectedAgents.Set(float64(connected))
+	metrics.HubDispatchLagSeconds.Set(lag)
 }
 
 // Handler mounts the ControlStream service with per-path identity-class
@@ -177,6 +202,7 @@ func (h *Hub) Register(ctx context.Context, req *connect.Request[v1.RegisterRequ
 	if err := h.st.ClusterConnected(ctx, cluster.ID, req.Msg.AgentVersion, fingerprint, req.Msg.SupportedWefteventversion, req.Msg.Capabilities); err != nil {
 		return nil, h.internalErr("register.cluster_connected", err)
 	}
+	h.refreshMetrics()
 	watermark, err := h.st.HighestDesiredRevision(ctx, cluster.ID)
 	if err != nil {
 		return nil, h.internalErr("register.highest_revision", err)
@@ -230,6 +256,8 @@ func (h *Hub) Connect(ctx context.Context, stream *connect.BidiStream[v1.StreamF
 		h.deny(ctx, cluster.ID, "controlstream.connect.stale_cert", nil)
 		return connect.NewError(connect.CodePermissionDenied, errors.New("superseded client certificate"))
 	}
+	h.refreshMetrics()
+	defer h.refreshMetrics()
 
 	// One writer owns stream.Send (connect handler conns are not safe for
 	// concurrent Send). The handler must never return while the writer
@@ -377,6 +405,7 @@ func (h *Hub) Connect(ctx context.Context, stream *connect.BidiStream[v1.StreamF
 				return err
 			}
 		case <-appends.C:
+			h.refreshMetrics()
 			refill()
 		case <-revocation.C:
 			c, err := h.st.GetClusterByID(ctx, cluster.ID)
@@ -514,20 +543,50 @@ func (h *Hub) handleAgentFrame(ctx context.Context, cluster store.Cluster, push 
 	case *v1.StreamFrame_LogChunk:
 		h.appendLog(cluster.ID, p.LogChunk)
 	case *v1.StreamFrame_AuditForward:
-		// v0.x records the relayed frame in the audit
-		// chain; the management-Gate re-verify lands with the per-cluster
-		// Gate profile.
-		raw, _ := json.Marshal(map[string]any{"envelope": shortType(f.Envelope)})
-		e := &store.AuditEntry{ActorType: "agent", ActorID: cluster.ID,
-			Action: "agent.audit_forward", ResourceType: "cluster", ResourceID: cluster.ID,
-			Payload: raw}
-		if err := h.st.Append(ctx, e); err == nil {
-			_ = h.st.Complete(ctx, e.ID, "success", nil)
-		}
+		h.handleAuditForward(ctx, cluster, p.AuditForward)
 	default:
 		h.deny(ctx, cluster.ID, "controlstream.frame.refused", map[string]any{"frame": shortType(f.Envelope)})
 	}
 	return nil
+}
+
+// handleAuditForward re-verifies and appends one per-cluster Gate decision
+// frame to the management audit chain (§5.8). Malformed or unverifiable
+// frames are refused and audited, never appended as success.
+func (h *Hub) handleAuditForward(ctx context.Context, cluster store.Cluster, af *v1.AuditForward) {
+	if af == nil || len(af.DecisionFrame) == 0 || af.BundleHash == "" ||
+		len(af.DecisionFrame) > logChunkCap || len(af.BundleHash) > 256 {
+		h.deny(ctx, cluster.ID, "controlstream.audit_forward.refused", map[string]any{
+			"reason": "invalid_audit_forward",
+		})
+		return
+	}
+	if h.auditVerifier == nil {
+		h.deny(ctx, cluster.ID, "controlstream.audit_forward.refused", map[string]any{
+			"reason": "verifier_unavailable",
+		})
+		return
+	}
+	if err := h.auditVerifier.VerifyAuditForward(ctx, cluster.ID, af.DecisionFrame, af.BundleHash); err != nil {
+		h.deny(ctx, cluster.ID, "controlstream.audit_forward.refused", map[string]any{
+			"reason": "verification_failed", "bundleHash": af.BundleHash, "err": err.Error(),
+		})
+		return
+	}
+	sum := sha256.Sum256(af.DecisionFrame)
+	raw, _ := json.Marshal(map[string]any{
+		"envelope":    TypeAuditForward,
+		"bundleHash":  af.BundleHash,
+		"frameSha256": fmt.Sprintf("%x", sum[:]),
+		"frameBytes":  len(af.DecisionFrame),
+		"verified":    true,
+	})
+	e := &store.AuditEntry{ActorType: "agent", ActorID: cluster.ID,
+		Action: "agent.audit_forward", ResourceType: "cluster", ResourceID: cluster.ID,
+		Payload: raw}
+	if err := h.st.Append(ctx, e); err == nil {
+		_ = h.st.Complete(ctx, e.ID, "success", nil)
+	}
 }
 
 // renew issues a replacement cert mid-stream (§5.10). The fingerprint

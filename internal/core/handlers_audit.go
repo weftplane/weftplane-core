@@ -93,15 +93,7 @@ func (s *Server) queryAudit(w http.ResponseWriter, r *http.Request, workspaceID 
 	if workspaceID != "" {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	var nextCursor *string
-	if next != "" {
-		nextCursor = &next
-	}
-	writeJSON(w, http.StatusOK, struct {
-		Items         []auditEntryJSON `json:"items"`
-		NextCursor    *string          `json:"nextCursor"`
-		TotalEstimate int              `json:"totalEstimate"`
-	}{Items: renderAuditEntries(items), NextCursor: nextCursor, TotalEstimate: total})
+	writeList(w, r, renderAuditEntries(items), next, total)
 }
 
 // auditEntryJSON is the openapi AuditEntry wire shape (required: id, time,
@@ -138,16 +130,11 @@ func renderAuditEntries(items []store.AuditQueryRow) []auditEntryJSON {
 	return out
 }
 
-// handleAuditVerify is GET /v1/audit/verify: the full-chain re-render plus
-// the latest §7.7 anchor time. The store's Verify was built for this exact
-// surface; the only new store surface is the anchor timestamp.
+// handleAuditVerify is GET /v1/audit/verify: the latest §6.8 verifier result
+// (tail/full run persisted by the verifier job), falling back to a live full
+// scan when no verifier run has been recorded yet.
 func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	if !s.authorize(w, r, rbac.ActionAuditVerify, platformTarget(r)) {
-		return
-	}
-	res, err := s.st.Verify(r.Context())
-	if err != nil {
-		internal(w, r)
 		return
 	}
 	anchored, err := s.st.LastAuditAnchor(r.Context())
@@ -159,19 +146,62 @@ func (s *Server) handleAuditVerify(w http.ResponseWriter, r *http.Request) {
 	if !anchored.IsZero() {
 		lastAnchored = &anchored
 	}
-	var headID *string
+	type verifyResponse struct {
+		Valid              bool       `json:"valid"`
+		HeadID             *string    `json:"headId"`
+		HeadHash           string     `json:"headHash"`
+		VerifiedRows       int        `json:"verifiedRows"`
+		LastAnchoredAt     *time.Time `json:"lastAnchoredAt"`
+		Mode               string     `json:"mode,omitempty"`
+		BrokenAt           *string    `json:"brokenAt,omitempty"`
+		Error              string     `json:"error,omitempty"`
+		InterruptedPending int        `json:"interruptedPending"`
+		Anchored           bool       `json:"anchored"`
+		StartedAt          *time.Time `json:"startedAt,omitempty"`
+		FinishedAt         *time.Time `json:"finishedAt,omitempty"`
+	}
+	latest, ok, err := s.st.LatestAuditVerification(r.Context())
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	if ok {
+		resp := verifyResponse{
+			Valid: latest.Valid, HeadHash: hex.EncodeToString(latest.HeadHash),
+			VerifiedRows: latest.VerifiedRows, LastAnchoredAt: lastAnchored,
+			Mode: latest.Mode, Error: latest.Err,
+			InterruptedPending: latest.InterruptedPending, Anchored: latest.Anchored,
+		}
+		if latest.HeadID != "" {
+			h := latest.HeadID
+			resp.HeadID = &h
+		}
+		if latest.BrokenAt != "" {
+			b := latest.BrokenAt
+			resp.BrokenAt = &b
+		}
+		started, finished := latest.StartedAt, latest.FinishedAt
+		resp.StartedAt, resp.FinishedAt = &started, &finished
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	res, err := s.st.Verify(r.Context())
+	if err != nil {
+		internal(w, r)
+		return
+	}
+	resp := verifyResponse{
+		Valid: res.Valid, HeadHash: hex.EncodeToString(res.HeadHash),
+		VerifiedRows: res.VerifiedRows, LastAnchoredAt: lastAnchored,
+		Mode: "full",
+	}
 	if res.HeadID != "" {
 		h := res.HeadID
-		headID = &h
+		resp.HeadID = &h
 	}
-	writeJSON(w, http.StatusOK, struct {
-		Valid          bool       `json:"valid"`
-		HeadID         *string    `json:"headId"`
-		HeadHash       string     `json:"headHash"`
-		VerifiedRows   int        `json:"verifiedRows"`
-		LastAnchoredAt *time.Time `json:"lastAnchoredAt"`
-	}{
-		Valid: res.Valid, HeadID: headID, HeadHash: hex.EncodeToString(res.HeadHash),
-		VerifiedRows: res.VerifiedRows, LastAnchoredAt: lastAnchored,
-	})
+	if res.BrokenAt != "" {
+		b := res.BrokenAt
+		resp.BrokenAt = &b
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

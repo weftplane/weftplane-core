@@ -126,7 +126,13 @@ func decodeSandboxJSON(r *http.Request, v any) error {
 func strictUnmarshal(data []byte, v any) error {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("trailing data")
+	}
+	return nil
 }
 
 func sandboxValidationProblem(w http.ResponseWriter, r *http.Request, detail string) {
@@ -164,7 +170,7 @@ func (s *Server) handleSandboxProvision(w http.ResponseWriter, r *http.Request) 
 		sandboxValidationProblem(w, r, "sandbox: "+err.Error())
 		return
 	}
-	name, spec, err := validateSandboxCR(&cr)
+	name, spec, annotations, err := validateSandboxCR(&cr)
 	if err != nil {
 		sandboxValidationProblem(w, r, err.Error())
 		return
@@ -218,7 +224,7 @@ func (s *Server) handleSandboxProvision(w http.ResponseWriter, r *http.Request) 
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        name,
 			Namespace:   kube.SandboxSystemNamespace,
-			Annotations: map[string]string{kube.AnnSandbox: "true"},
+			Annotations: annotations,
 		},
 		Spec: *spec,
 	}); err != nil {
@@ -379,57 +385,70 @@ func (s *Server) auditSandbox(r *http.Request, ws *store.Workspace, action, reso
 // egress profile fixed, sbx-* name, positive resources, non-negative §5.5
 // budget caps, the derived lease Secret name, and the exact sandbox marker
 // annotation. Anything Core would not write is refused, not dropped.
-func validateSandboxCR(cr *sandboxCRWire) (string, *kube.SandboxRunSpec, error) {
+func validateSandboxCR(cr *sandboxCRWire) (string, *kube.SandboxRunSpec, map[string]string, error) {
 	if cr.APIVersion != agentsAPIVersion {
-		return "", nil, errors.New("apiVersion: must be " + agentsAPIVersion)
+		return "", nil, nil, errors.New("apiVersion: must be " + agentsAPIVersion)
 	}
 	if cr.Kind != "SandboxRun" {
-		return "", nil, errors.New("kind: must be SandboxRun")
+		return "", nil, nil, errors.New("kind: must be SandboxRun")
 	}
 	if cr.Metadata.Name == nil || !sandboxNameRE.MatchString(*cr.Metadata.Name) {
-		return "", nil, errors.New("metadata.name: must be sbx-<suffix> (lowercase DNS-1123, suffix ≤ 50 chars)")
+		return "", nil, nil, errors.New("metadata.name: must be sbx-<suffix> (lowercase DNS-1123, suffix ≤ 50 chars)")
 	}
-	if v, ok := cr.Metadata.Annotations[kube.AnnSandbox]; !ok || v != "true" || len(cr.Metadata.Annotations) != 1 {
-		return "", nil, errors.New("metadata.annotations: exactly {" + kube.AnnSandbox + `: "true"} is allowed`)
+	if v, ok := cr.Metadata.Annotations[kube.AnnSandbox]; !ok || v != "true" {
+		return "", nil, nil, errors.New("metadata.annotations: " + kube.AnnSandbox + ` must be "true"`)
+	}
+	annotations := map[string]string{kube.AnnSandbox: "true"}
+	for k, v := range cr.Metadata.Annotations {
+		switch k {
+		case kube.AnnSandbox:
+		case kube.AnnReleaseDigest:
+			if !mcpDigestRE.MatchString(v) {
+				return "", nil, nil, errors.New("metadata.annotations." + kube.AnnReleaseDigest + ": must be sha256:<64 hex>")
+			}
+			annotations[k] = v
+		default:
+			return "", nil, nil, errors.New("metadata.annotations: only " + kube.AnnSandbox + " and " + kube.AnnReleaseDigest + " are allowed")
+		}
 	}
 	if cr.Spec.Workspace == nil || *cr.Spec.Workspace == "" {
-		return "", nil, errors.New("spec.workspace: required")
+		return "", nil, nil, errors.New("spec.workspace: required")
 	}
 	if cr.Spec.Project == nil || *cr.Spec.Project == "" {
-		return "", nil, errors.New("spec.project: required")
+		return "", nil, nil, errors.New("spec.project: required")
 	}
 	if cr.Spec.DefinitionDigest == nil || !mcpDigestRE.MatchString(*cr.Spec.DefinitionDigest) {
-		return "", nil, errors.New("spec.definitionDigest: must be sha256:<64 hex>")
+		return "", nil, nil, errors.New("spec.definitionDigest: must be sha256:<64 hex>")
 	}
 	def, err := validateSandboxDefinition(cr.Spec.Definition, *cr.Spec.DefinitionDigest)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if cr.Spec.TTL == nil {
-		return "", nil, errors.New("spec.ttl: required")
+		return "", nil, nil, errors.New("spec.ttl: required")
 	}
 	ttl, err := time.ParseDuration(*cr.Spec.TTL)
 	if err != nil {
-		return "", nil, errors.New("spec.ttl: invalid duration")
+		return "", nil, nil, errors.New("spec.ttl: invalid duration")
 	}
 	if ttl <= 0 || ttl > maxSandboxTTL {
-		return "", nil, errors.New("spec.ttl: must be > 0 and ≤ 8h")
+		return "", nil, nil, errors.New("spec.ttl: must be > 0 and ≤ 8h")
 	}
 	if cr.Spec.Resources == nil {
-		return "", nil, errors.New("spec.resources: required")
+		return "", nil, nil, errors.New("spec.resources: required")
 	}
 	res := cr.Spec.Resources
 	if res.CPU == nil || res.Memory == nil || res.Pods == nil {
-		return "", nil, errors.New("spec.resources: cpu, memory, and pods are required")
+		return "", nil, nil, errors.New("spec.resources: cpu, memory, and pods are required")
 	}
 	for name, v := range map[string]*string{"cpu": res.CPU, "memory": res.Memory} {
 		q, perr := resource.ParseQuantity(*v)
 		if perr != nil || q.Sign() <= 0 {
-			return "", nil, errors.New("spec.resources." + name + ": must be a positive quantity")
+			return "", nil, nil, errors.New("spec.resources." + name + ": must be a positive quantity")
 		}
 	}
 	if *res.Pods <= 0 {
-		return "", nil, errors.New("spec.resources.pods: must be positive")
+		return "", nil, nil, errors.New("spec.resources.pods: must be positive")
 	}
 	// §5.5: the applied budget caps ride together and are never negative
 	// (the operator schema's Minimum=0 is the backstop); a zero-value
@@ -437,29 +456,29 @@ func validateSandboxCR(cr *sandboxCRWire) (string, *kube.SandboxRunSpec, error) 
 	var budget *kube.SandboxBudget
 	if b := cr.Spec.Budget; b != nil {
 		if b.TokenCap == nil || b.CostCapMicros == nil {
-			return "", nil, errors.New("spec.budget: tokenCap and costCapMicros are required")
+			return "", nil, nil, errors.New("spec.budget: tokenCap and costCapMicros are required")
 		}
 		if *b.TokenCap < 0 {
-			return "", nil, errors.New("spec.budget.tokenCap: must not be negative")
+			return "", nil, nil, errors.New("spec.budget.tokenCap: must not be negative")
 		}
 		if *b.CostCapMicros < 0 {
-			return "", nil, errors.New("spec.budget.costCapMicros: must not be negative")
+			return "", nil, nil, errors.New("spec.budget.costCapMicros: must not be negative")
 		}
 		if *b.TokenCap != 0 || *b.CostCapMicros != 0 {
 			budget = &kube.SandboxBudget{TokenCap: *b.TokenCap, CostCapMicros: *b.CostCapMicros}
 		}
 	}
 	if cr.Spec.GatewayLease == nil || cr.Spec.GatewayLease.SecretName == nil {
-		return "", nil, errors.New("spec.gatewayLease.secretName: required")
+		return "", nil, nil, errors.New("spec.gatewayLease.secretName: required")
 	}
 	// The lease Secret name is not caller-chosen: it is derived from the run
 	// id exactly as the studio composer does (wp-sbx-<runId>-lease), so the
 	// write-ahead lease write can never aim at a foreign Secret.
 	if want := sandboxNamespaceOf(*cr.Metadata.Name) + "-lease"; *cr.Spec.GatewayLease.SecretName != want {
-		return "", nil, fmt.Errorf("spec.gatewayLease.secretName: must be the derived lease name %q", want)
+		return "", nil, nil, fmt.Errorf("spec.gatewayLease.secretName: must be the derived lease name %q", want)
 	}
 	if cr.Spec.EgressProfile == nil || *cr.Spec.EgressProfile != "gateway+lens" {
-		return "", nil, errors.New("spec.egressProfile: must be gateway+lens")
+		return "", nil, nil, errors.New("spec.egressProfile: must be gateway+lens")
 	}
 	spec := &kube.SandboxRunSpec{
 		Workspace:        *cr.Spec.Workspace,
@@ -482,29 +501,42 @@ func validateSandboxCR(cr *sandboxCRWire) (string, *kube.SandboxRunSpec, error) 
 	if cr.Spec.Telemetry != nil && cr.Spec.Telemetry.Ingest != nil {
 		spec.Telemetry = kube.SandboxTelemetry{Ingest: *cr.Spec.Telemetry.Ingest}
 	}
-	return *cr.Metadata.Name, spec, nil
+	return *cr.Metadata.Name, spec, annotations, nil
 }
 
-// validateSandboxDefinition enforces the content hash over the compact
-// serialization: the composer emits canonical JSON, so the compact form is
-// byte-identical to what was hashed while remaining insensitive to the
-// envelope's whitespace.
+// validateSandboxDefinition hashes the canonical JSON form (sorted keys,
+// compact, preserved number spelling, no HTML escaping) and writes that same
+// form: the apiserver re-encodes preserved-unknown objects, so hashing the
+// served bytes would let a non-canonical client pass Core then fail the
+// Operator's canonical digest check.
 func validateSandboxDefinition(def json.RawMessage, want string) ([]byte, error) {
 	if len(def) == 0 {
 		return nil, errors.New("spec.definition: required")
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, def); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(def))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
 		return nil, errors.New("spec.definition: must be valid JSON")
 	}
-	if compact.Len() > maxDefinitionBytes {
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("spec.definition: must be a single JSON value")
+	}
+	var canonical bytes.Buffer
+	enc := json.NewEncoder(&canonical)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, errors.New("spec.definition: must be valid JSON")
+	}
+	out := bytes.TrimRight(canonical.Bytes(), "\n")
+	if len(out) > maxDefinitionBytes {
 		return nil, errors.New("spec.definition: exceeds 256KiB")
 	}
-	sum := sha256.Sum256(compact.Bytes())
+	sum := sha256.Sum256(out)
 	if "sha256:"+hex.EncodeToString(sum[:]) != want {
 		return nil, errors.New("spec.definition: sha256 does not match spec.definitionDigest")
 	}
-	return compact.Bytes(), nil
+	return out, nil
 }
 
 // sandboxNamespaceOf derives the operator's wp-sbx-{suffix} namespace from

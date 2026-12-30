@@ -29,11 +29,12 @@ import (
 	"github.com/weftplane/weftplane-core/internal/httpx"
 	"github.com/weftplane/weftplane-core/internal/rbac"
 	"github.com/weftplane/weftplane-core/internal/spoke"
+	"github.com/weftplane/weftplane-core/internal/store"
 )
 
 func (s *Server) approvalRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /v1/approvals", s.authenticated(s.handleApprovalList))
-	mux.HandleFunc("POST /v1/approvals/{approvalId}/decision", s.authenticated(s.handleApprovalDecide))
+	mux.HandleFunc("POST /v1/approvals/{approvalId}/decision", s.authenticated(s.idempotent(s.handleApprovalDecide)))
 }
 
 // gateUnavailable answers the shared 503 when the approvals client is nil
@@ -206,6 +207,22 @@ func (s *Server) handleApprovalDecide(w http.ResponseWriter, r *http.Request) {
 		s.writeGateError(w, r, err)
 		return
 	}
+	evWS := ""
+	if isUUID(ap.GetWorkspace()) {
+		evWS = ap.GetWorkspace()
+	}
+	decidedAt := ""
+	if ts := resp.GetDecidedAt(); ts != nil {
+		decidedAt = ts.AsTime().UTC().Format(timeRFC3339)
+	}
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventApprovalDecided, Subject: id, WorkspaceID: evWS,
+		Data: mustJSON(map[string]any{
+			"approvalId": id, "workspaceId": ap.GetWorkspace(),
+			"decision": body.Decision, "note": body.Note,
+			"actorId": p.ID, "decidedAt": decidedAt,
+		}),
+	})
 	writeProtoJSON(w, r, http.StatusOK, resp)
 }
 

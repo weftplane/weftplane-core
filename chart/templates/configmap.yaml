@@ -1,0 +1,44 @@
+{{- $cfg := .Values.config -}}
+{{- $rl := $cfg.rateLimit -}}
+{{- $flags := list -}}
+{{- range $k := keys $cfg.featureFlags | sortAlpha -}}
+{{- $flags = append $flags (printf "%s=%v" $k (index $cfg.featureFlags $k)) -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}-config
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+data:
+  CORE_REGISTRY_URL: {{ $cfg.registryURL | default "" | quote }}
+  CORE_GATE_URL: {{ $cfg.gateURL | default "" | quote }}
+  CORE_FLEET_URL: {{ $cfg.fleetURL | default "" | quote }}
+  CORE_FLEET_NAMESPACE: {{ $cfg.fleetNamespace | default "weftplane-system" | quote }}
+  CORE_CONSOLE_URL: {{ $cfg.consoleURL | default "" | quote }}
+  CORE_LINK_ISSUER: {{ $cfg.linkIssuer | default "https://core.weftplane.internal" | quote }}
+  CORE_IDP_ISSUER: {{ $cfg.idpIssuer | default "" | quote }}
+  CORE_IDP_AUDIENCE: {{ $cfg.idpAudience | default "weftplane-core" | quote }}
+  POLICY_ENFORCED: {{ $cfg.policyEnforced | default "" | quote }}
+  WEFT_TRUSTED_PROXY_HOPS: {{ $cfg.trustedProxyHops | default 0 | quote }}
+  CORE_CORS_ALLOW_ORIGINS: {{ join "," ($cfg.corsAllowOrigins | default list) | quote }}
+  CORE_LOG_SOURCE_MODE: {{ $cfg.logSourceMode | default "direct" | quote }}
+  CORE_PUBLISH_TIMEOUT: {{ $cfg.publishTimeout | default "" | quote }}
+  CORE_WEBHOOK_POLL_INTERVAL: {{ $cfg.webhookPollInterval | default "" | quote }}
+  CORE_WEBHOOK_EGRESS_PROXY_URL: {{ $cfg.webhookEgressProxyURL | default "" | quote }}
+  CORE_WEBHOOK_DESTINATION_ALLOWLIST: {{ join "," ($cfg.webhookDestinationAllowlist | default list) | quote }}
+  CORE_AUDIT_ANCHOR_SINK_URL: {{ $cfg.auditAnchorSinkURL | default "" | quote }}
+  CORE_AUDIT_VERIFY_TAIL_INTERVAL: {{ $cfg.auditVerifyTailInterval | default "" | quote }}
+  CORE_AUDIT_VERIFY_FULL_INTERVAL: {{ $cfg.auditVerifyFullInterval | default "" | quote }}
+  CORE_WORKSPACE_FINALIZE_INTERVAL: {{ $cfg.workspaceFinalizeInterval | default "" | quote }}
+  CORE_HUB_ENDPOINT: {{ $cfg.hubEndpoint | default "" | quote }}
+  CORE_DRAIN_DELAY: {{ $cfg.drainDelay | default "" | quote }}
+  CORE_RATE_LIMIT_AUTH_PER_MINUTE: {{ $rl.authPerMinute | default "" | quote }}
+  CORE_RATE_LIMIT_AUTH_BURST: {{ $rl.authBurst | default "" | quote }}
+  CORE_RATE_LIMIT_DEFAULT_PER_MINUTE: {{ $rl.defaultPerMinute | default "" | quote }}
+  CORE_RATE_LIMIT_DEFAULT_BURST: {{ $rl.defaultBurst | default "" | quote }}
+  CORE_RATE_LIMIT_WORKSPACE_WRITES_PER_MINUTE: {{ $rl.workspaceWritesPerMinute | default "" | quote }}
+  CORE_RATE_LIMIT_WORKSPACE_WRITES_BURST: {{ $rl.workspaceWritesBurst | default "" | quote }}
+  CORE_RATE_LIMIT_WEBHOOKS_PER_MINUTE: {{ $rl.webhooksPerMinute | default "" | quote }}
+  CORE_RATE_LIMIT_WEBHOOKS_BURST: {{ $rl.webhooksBurst | default "" | quote }}
+  CORE_FEATURE_FLAGS: {{ join "," $flags | quote }}

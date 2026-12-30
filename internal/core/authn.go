@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -9,8 +10,10 @@ import (
 
 	"github.com/weftplane/weftplane-core/internal/auth"
 	"github.com/weftplane/weftplane-core/internal/httpx"
+	"github.com/weftplane/weftplane-core/internal/metrics"
 	"github.com/weftplane/weftplane-core/internal/ratelimit"
 	"github.com/weftplane/weftplane-core/internal/rbac"
+	"github.com/weftplane/weftplane-core/internal/store"
 )
 
 // Token prefixes (§7.1): refresh tokens never authenticate API requests,
@@ -90,6 +93,10 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if !strings.HasPrefix(p, "/v1/") || (r.Method == http.MethodPost && publicV1Posts[p]) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if websocketLogTicketRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -187,7 +194,12 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request, action rbac.A
 		func(ctx context.Context) ([]rbac.Binding, error) {
 			return s.collectBindings(ctx, p)
 		})
+	metrics.AuthzCacheHitRatio.Set(s.bindings.HitRatio())
 	if err != nil {
+		if errors.Is(err, store.ErrUnknownToken) {
+			s.writeUnauthenticated(w, r)
+			return false
+		}
 		internal(w, r)
 		return false
 	}

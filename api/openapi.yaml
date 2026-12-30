@@ -1,17 +1,20 @@
 openapi: 3.1.0
 info:
   title: Weftplane Core API (C1)
-  version: 0.3.0-a2
+  version: 1.0.10
   description: |
     Weftplane Core REST surface (C1) — per design-core.md §5.
     Conventions (§5.1): errors are RFC 9457 `application/problem+json` with
     `type` URIs under `https://weftplane.io/problems/{slug}` and extension
-    members `requestId`, `ruleIds` (policy denials), `details`; lists are
-    cursor-paginated (`?cursor=&limit=`, default 50, max 500) returning
-    `{items, nextCursor, totalEstimate}` — except the artifact surface,
-    which relays the Registry C2's own response shapes verbatim (§5.2
-    proxy); unsafe methods honor
-    `Idempotency-Key` (24 h replay); every response carries `X-Request-Id`.
+    members `requestId`, `ruleIds` (policy denials), `details`; collection
+    lists are cursor-paginated (`?cursor=&limit=`, default 50, max 500)
+    returning `{items, nextCursor, totalEstimate}`, accept `?fields=` for
+    field projection, and accept `?sort=` over the handler's documented
+    field allowlist (prefix `-` for descending) — except the artifact
+    surface, which relays the Registry C2's own response shapes verbatim
+    (§5.2 proxy), and the Gate approval proxy's offset pagination; unsafe
+    methods honor `Idempotency-Key` (24 h replay) where the operation
+    declares the header; every response carries `X-Request-Id`.
     Auth: `Authorization: Bearer` with a Core access JWT (15 min,
     `aud=weftplane-core`) or a `wfp_` api token. Deny-by-default RBAC (§6.2):
     any action without an explicit allow binding is 403.
@@ -26,14 +29,17 @@ info:
     `policy-precheck-unavailable`
     (503, retryable), `policy-enforcement-absent` (503).
 servers:
-  - url: http://localhost:8080
-    description: Public REST surface (8080). Ops surface (8081) serves /healthz, /readyz, /metrics.
+  - url: http://localhost:8081
+    description: Public REST + ops surface (default PORT 8081; serves /healthz, /readyz, /metrics). The internal mTLS listener defaults to :9443.
 tags:
   - name: auth
   - name: iam
   - name: artifacts
   - name: releases
   - name: definitions
+  - name: events
+  - name: webhooks
+  - name: logs
   - name: audit
   - name: sandboxes
   - name: fleet
@@ -63,8 +69,13 @@ paths:
         "200":
           description: Ready.
           content:
-            text/plain:
-              schema: { type: string, const: ok }
+            application/json:
+              schema:
+                type: object
+                required: [status, checks]
+                properties:
+                  status: { type: string, enum: [ready] }
+                  checks: { type: object, additionalProperties: true }
         "503":
           $ref: "#/components/responses/Problem"
   /.well-known/jwks.json:
@@ -113,6 +124,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionCreated" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     get:
@@ -167,6 +180,7 @@ paths:
       operationId: revokeSession
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
         - name: sessionId
           in: path
           required: true
@@ -330,6 +344,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: Projects.
@@ -344,7 +360,7 @@ paths:
       tags: [iam]
       summary: Create a project (namespace auto-assigned)
       operationId: createProject
-      x-required-role: A
+      x-required-role: project.create
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -386,9 +402,9 @@ paths:
           $ref: "#/components/responses/Problem"
     patch:
       tags: [iam]
-      summary: Update a project (status)
+      summary: Update a project (displayName and/or status)
       operationId: patchProject
-      x-required-role: A
+      x-required-role: project.create
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -397,12 +413,15 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status]
               properties:
+                displayName:
+                  type: string
+                  minLength: 1
+                  maxLength: 128
                 status:
                   type: string
                   enum: [active, suspended]
-                  description: Zero-migration status patch (projects.status is free text); displayName is spec-deferred.
+              description: At least one of displayName or status is required.
       responses:
         "200":
           description: Updated project.
@@ -417,7 +436,7 @@ paths:
       tags: [iam]
       summary: Delete a project
       operationId: deleteProject
-      x-required-role: A
+      x-required-role: project.create
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
@@ -437,6 +456,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: Role bindings.
@@ -503,6 +524,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: Role bindings.
@@ -566,6 +589,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: Bindings.
@@ -1009,6 +1034,7 @@ paths:
       x-required-role: A
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
         - $ref: "#/components/parameters/Workspace"
         - name: serviceAccountId
           in: path
@@ -1057,6 +1083,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ArtifactSearch" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/resolve:
@@ -1101,6 +1129,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ResolveResponse" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/pull-credentials:
@@ -1135,6 +1165,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PullCredentials" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/artifacts/{artifactId}:
@@ -1157,6 +1189,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ArtifactDetail" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/artifacts/{artifactId}/versions:
@@ -1181,6 +1215,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ArtifactVersionList" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/artifacts/{artifactId}/versions/{version}:
@@ -1207,6 +1243,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ArtifactVersion" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/artifacts/{artifactId}/versions/{version}/verification:
@@ -1236,6 +1274,8 @@ paths:
                 oneOf:
                   - { $ref: "#/components/schemas/Verification" }
                   - { type: "null" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/workspaces/{workspace}/releases:
@@ -1250,6 +1290,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: Releases.
@@ -1258,6 +1300,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReleaseList" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     post:
@@ -1269,7 +1313,13 @@ paths:
         Gate deploy-precheck (advisory) → AgentRelease CR write → 201, or
         → 202 awaiting_approval when the pre-check parks on a
         require-approval decision (the CR is still written — §6.4).
-        Problem outcomes: `unpinned` (422 — no resolvable artifact reference),
+        Problem outcomes: `validation-failed` (422 — non-empty
+        `target.cluster` is rejected because Core does not create AgentFleets
+        or patch them for placement/routing; its only AgentFleet patch is the
+        key-scoped abort annotation `agents.weftplane.io/fleet-abort` applied
+        by `POST /v1/workspaces/{workspace}/fleets/{name}:abort`, preserving
+        existing annotations; create the AgentFleet separately), `unpinned`
+        (422 — no resolvable artifact reference),
         `policy-denied` (422 + ruleIds — pre-check deny, no CR write),
         `policy-pending` (422 — artifact publish decision outstanding),
         `policy-enforcement-absent` (503 — Gate validating webhook absent),
@@ -1349,6 +1399,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Release" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     patch:
@@ -1373,6 +1425,8 @@ paths:
               schema: { $ref: "#/components/schemas/Release" }
         "409":
           $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     delete:
@@ -1385,6 +1439,8 @@ paths:
       responses:
         "204":
           description: Retired.
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/workspaces/{workspace}/releases/{namespace}/{name}/describe:
@@ -1406,6 +1462,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ReleaseDescribe" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/workspaces/{workspace}/agent_definitions:
@@ -1420,6 +1478,8 @@ paths:
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - $ref: "#/components/parameters/Sort"
       responses:
         "200":
           description: AgentDefinitions.
@@ -1428,6 +1488,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AgentDefinitionList" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     post:
@@ -1452,6 +1514,8 @@ paths:
               schema: { $ref: "#/components/schemas/AgentDefinition" }
         "409":
           $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/workspaces/{workspace}/agent_definitions/{namespace}/{name}:
@@ -1473,6 +1537,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AgentDefinition" }
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
     patch:
@@ -1497,6 +1563,797 @@ paths:
               schema: { $ref: "#/components/schemas/AgentDefinition" }
         "409":
           $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/publishes:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    post:
+      tags: [artifacts]
+      summary: Publish a validated Registry staging session
+      description: |
+        Synchronous publish orchestration (§6.3), bounded by
+        `CORE_PUBLISH_TIMEOUT` (default 30 s). A `stagingRef` publish resolves
+        and validates the Registry staging session, runs Gate's advisory
+        publish pre-check against the session artifact identity/digests, then
+        commits through Registry. An inline `artifact` (`name`, `version`,
+        raw `descriptor`, `layers`, optional `labels`/`channels`/
+        `expectedVersion`) is validated locally (including `expectedVersion`)
+        and pre-checked by Gate before anything is staged; only an allowed or
+        unavailable pre-check calls Registry `publish/stage` with the
+        descriptor bytes preserved verbatim, verifies the staged version, and
+        commits. A Gate deny returns `policy-denied`; an unavailable pre-check
+        commits with `policyPending=true`/`policyState=pending` unless the
+        workspace sets `settings.publish.fail-closed` (retryable `503
+        policy-precheck-unavailable`). `policyPending` is forwarded to the
+        Registry commit, response, audit detail, and emitted
+        `io.weftplane.artifact.published` event. Returns the committed version
+        with `digest`/`releaseDigest` plus optional
+        verification/validation payloads. Unsafe: honors `Idempotency-Key`.
+      operationId: publishArtifact
+      x-required-role: artifact.publish
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublishRequest" }
+      responses:
+        "201":
+          description: Artifact version committed.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishResponse" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+        "502":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/publish/sessions:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    post:
+      tags: [artifacts]
+      summary: Create a Registry publish session through Core
+      description: |
+        Core-proxied two-phase publish session creation for Console/CLI.
+        The request body is forwarded to Registry with its bytes preserved
+        (including descriptor whitespace) and the resolved workspace UUID
+        as the forwarded workspace context. Returns Registry's 201
+        `{session, report, pushPlan}` envelope. `Idempotency-Key` is forwarded
+        to Registry when present, but Registry replays only inline stage and
+        commit — not session creation — and Core adds no replay layer on this
+        proxy route, so a retry is not deduplicated.
+      operationId: createPublishSession
+      x-required-role: artifact.publish
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Forwarded to Registry; not replayed for session creation (Registry replay covers inline stage and commit only).
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublishSessionCreateRequest" }
+      responses:
+        "201":
+          description: Publish session created and validated.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishSessionCreateResponse" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "413":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/publish/sessions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: workspace
+        in: query
+        required: false
+        description: Workspace name context; required unless exactly one workspace exists.
+        schema: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+    get:
+      tags: [artifacts]
+      summary: Read a publish session
+      description: |
+        Core-proxied Registry publish-session read. Returns Registry's
+        `{session}` envelope (clients may also accept a session-shaped body).
+        Responses and Registry problem bodies pass through with status intact.
+      operationId: getPublishSession
+      x-required-role: artifact.publish
+      responses:
+        "200":
+          description: Publish session state.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/PublishSessionEnvelope"
+                  - $ref: "#/components/schemas/PublishSession"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "410":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [artifacts]
+      summary: Cancel a publish session
+      description: |
+        Core-proxied Registry publish-session cancel. Returns Registry's
+        updated `{session}` envelope. `Idempotency-Key` is forwarded to
+        Registry when present, but Registry does not replay cancel (only
+        inline stage and commit are replayed); Core adds no replay layer here,
+        so a retry is not deduplicated.
+      operationId: cancelPublishSession
+      x-required-role: artifact.publish
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Forwarded to Registry; not replayed for cancel (Registry replay covers inline stage and commit only).
+          schema: { type: string, maxLength: 255 }
+      responses:
+        "200":
+          description: Publish session cancelled.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/PublishSessionEnvelope"
+                  - $ref: "#/components/schemas/PublishSession"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "410":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/publish/sessions/{id}/manifest:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: workspace
+        in: query
+        required: false
+        description: Workspace name context; required unless exactly one workspace exists.
+        schema: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+    put:
+      tags: [artifacts]
+      summary: Report a pushed manifest digest for a publish session
+      description: |
+        Core-proxied Registry manifest reconciliation. Accepts
+        `{"manifestDigest":"sha256:..."}` and returns Registry's
+        `{session}` envelope (or a session-shaped body) with status intact.
+        `Idempotency-Key` is forwarded to Registry when present, but
+        Registry does not replay manifest reconciliation (only inline stage
+        and commit are replayed); Core adds no replay layer here, so a retry
+        is not deduplicated.
+      operationId: putPublishSessionManifest
+      x-required-role: artifact.publish
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          description: Forwarded to Registry; not replayed for manifest reconciliation (Registry replay covers inline stage and commit only).
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PublishSessionManifestRequest" }
+      responses:
+        "200":
+          description: Manifest reconciled with the publish session.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/PublishSessionEnvelope"
+                  - $ref: "#/components/schemas/PublishSession"
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "410":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/dashboard/links:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    post:
+      tags: [meta]
+      summary: Mint a short-lived Console deep-link token
+      description: |
+        Mints an ES256 compact JWS (`kid` from Core's active signer) for
+        the Console `/link?slt=…` flow. Claims: `iss` (`CORE_LINK_ISSUER`,
+        default `https://core.weftplane.internal`), `aud`
+        `weftplane-console`, `sub`, `jti`, `iat`, `exp` (`iat+300`),
+        `wfp_ws` (workspace name), `wfp_view`. Response is
+        `Cache-Control: no-store`; audit records view/workspace/expiry and
+        never the token. `url` is present only when `CORE_CONSOLE_URL` is
+        configured.
+      operationId: createDashboardLink
+      x-required-role: V
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DashboardLinkRequest" }
+      responses:
+        "201":
+          description: Deep-link token minted.
+          headers:
+            Cache-Control:
+              description: Always `no-store`.
+              schema: { type: string, const: "no-store" }
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardLinkResponse" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/events:
+    get:
+      tags: [events]
+      summary: Query the platform event outbox (CloudEvents 1.0)
+      description: |
+        Platform-scope event feed backed by `events.events`, newest first.
+        Supports exact `type`, `prefix`, and RFC 3339 `since` filters plus
+        cursor pagination and field projection.
+      operationId: listPlatformEvents
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: prefix
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Event envelope page.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/events:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [events]
+      summary: Query workspace events (CloudEvents 1.0 outbox feed)
+      description: |
+        Workspace-scoped event feed. Supports exact `type`, `prefix`, and
+        RFC 3339 `since` filters plus cursor pagination and field projection.
+      operationId: listWorkspaceEvents
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+        - name: type
+          in: query
+          schema: { type: string }
+        - name: prefix
+          in: query
+          schema: { type: string }
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: Event envelope page.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventList" }
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/platform/webhook_subscriptions:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+    get:
+      tags: [webhooks]
+      summary: List platform-scope webhook subscriptions
+      operationId: listPlatformWebhookSubscriptions
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Webhook subscriptions.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscriptionList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [webhooks]
+      summary: Create a platform-scope webhook subscription
+      description: |
+        Validates the endpoint against the SSRF policy (public address
+        resolve, optional egress proxy/allowlist), creates a
+        `pending_handshake` subscription and returns the HMAC signing secret
+        exactly once. Idempotent replay scrubs the secret. Honors
+        `Idempotency-Key`.
+      operationId: createPlatformWebhookSubscription
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionCreate" }
+      responses:
+        "201":
+          description: Subscription created; `secret` is shown once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/platform/webhook_subscriptions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+        description: Subscription UUID, or `<uuid>:rotate` / `<uuid>:test` for POST actions.
+    get:
+      tags: [webhooks]
+      summary: Get a platform-scope webhook subscription
+      operationId: getPlatformWebhookSubscription
+      x-required-role: PA
+      responses:
+        "200":
+          description: Webhook subscription.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [webhooks]
+      summary: Update a platform-scope webhook subscription
+      description: |
+        Partial update of endpoint URL, description, event filters, or
+        status (`active`/`paused`). Changing the endpoint resets it to
+        `pending_handshake`; activating before a handshake is 409. Honors
+        `Idempotency-Key`.
+      operationId: patchPlatformWebhookSubscription
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionPatch" }
+      responses:
+        "200":
+          description: Updated webhook subscription.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [webhooks]
+      summary: Delete a platform-scope webhook subscription
+      operationId: deletePlatformWebhookSubscription
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted.
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [webhooks]
+      summary: Rotate a signing secret or enqueue a test delivery
+      description: |
+        `POST .../{id}:rotate` rotates the HMAC signing secret (returns the
+        new secret once); `POST .../{id}:test` enqueues a test delivery
+        (202). The `{id}` path segment carries the action suffix. Honors
+        `Idempotency-Key`.
+      operationId: actPlatformWebhookSubscription
+      x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Rotated subscription (secret shown once).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "202":
+          description: Test delivery queued.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookTestQueued" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/webhook_subscriptions:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [webhooks]
+      summary: List workspace webhook subscriptions
+      operationId: listWorkspaceWebhookSubscriptions
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
+      responses:
+        "200":
+          description: Webhook subscriptions.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscriptionList" }
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [webhooks]
+      summary: Create a workspace webhook subscription
+      description: |
+        Validates the endpoint against the SSRF policy, enforces the
+        workspace `maxWebhookSubscriptions` quota, creates a
+        `pending_handshake` subscription and returns the HMAC signing secret
+        exactly once. Idempotent replay scrubs the secret. Honors
+        `Idempotency-Key`.
+      operationId: createWorkspaceWebhookSubscription
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionCreate" }
+      responses:
+        "201":
+          description: Subscription created; `secret` is shown once.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/webhook_subscriptions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+        description: Subscription UUID, or `<uuid>:rotate` / `<uuid>:test` for POST actions.
+    get:
+      tags: [webhooks]
+      summary: Get a workspace webhook subscription
+      operationId: getWorkspaceWebhookSubscription
+      x-required-role: V
+      responses:
+        "200":
+          description: Webhook subscription.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    patch:
+      tags: [webhooks]
+      summary: Update a workspace webhook subscription
+      description: |
+        Partial update of endpoint URL, description, event filters, or
+        status (`active`/`paused`). Changing the endpoint resets it to
+        `pending_handshake`; activating before a handshake is 409. Honors
+        `Idempotency-Key`.
+      operationId: patchWorkspaceWebhookSubscription
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WebhookSubscriptionPatch" }
+      responses:
+        "200":
+          description: Updated webhook subscription.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "422":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    delete:
+      tags: [webhooks]
+      summary: Delete a workspace webhook subscription
+      operationId: deleteWorkspaceWebhookSubscription
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "204":
+          description: Deleted.
+        "404":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+    post:
+      tags: [webhooks]
+      summary: Rotate a signing secret or enqueue a test delivery
+      description: |
+        `POST .../{id}:rotate` rotates the HMAC signing secret (returns the
+        new secret once); `POST .../{id}:test` enqueues a test delivery
+        (202). The `{id}` path segment carries the action suffix. Honors
+        `Idempotency-Key`.
+      operationId: actWorkspaceWebhookSubscription
+      x-required-role: A
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Rotated subscription (secret shown once).
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookSubscription" }
+        "202":
+          description: Test delivery queued.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebhookTestQueued" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/releases/{namespace}/{name}/logs/ticket:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    post:
+      tags: [logs]
+      summary: Mint a one-time WebSocket log streaming ticket
+      description: |
+        Issues a single-use ticket (30 s TTL, stored hashed) bound to the
+        release, workspace and session for the WebSocket log endpoint.
+        Honors `Idempotency-Key`; a replay does not return the plaintext
+        ticket again.
+      operationId: createReleaseLogTicket
+      x-required-role: V
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "201":
+          description: Ticket issued.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogTicket" }
+        "404":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/releases/{namespace}/{name}/logs:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Namespace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [logs]
+      summary: Stream release logs over SSE or WebSocket
+      description: |
+        Server-Sent Events (`Accept: text/event-stream`) with
+        `Last-Event-ID` resume over a 256 KiB per-release resume buffer, or
+        an RFC 6455 WebSocket upgrade authenticated by a one-time `?ticket=`
+        from the ticket endpoint (or the ticket as
+        `Sec-WebSocket-Protocol`). Enforces per-token and per-IP concurrent
+        stream caps (429 + `Retry-After`). Events are `log` (JSON
+        `{offset,ts,line}`), `status`, and `error`.
+      operationId: streamReleaseLogs
+      x-required-role: V
+      parameters:
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: tail
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: ticket
+          in: query
+          description: One-time WebSocket ticket (WebSocket upgrade only).
+          schema: { type: string }
+        - name: Last-Event-ID
+          in: header
+          description: Last received SSE event id (offset) for resume.
+          schema: { type: string }
+      responses:
+        "200":
+          description: SSE log stream (`text/event-stream`) or WebSocket upgrade.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            text/event-stream:
+              schema: { type: string }
+        "401":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "406":
+          $ref: "#/components/responses/Problem"
+        "429":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/audit:
@@ -1509,6 +2366,7 @@ paths:
         - $ref: "#/components/parameters/RequestId"
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
         - name: action
           in: query
           schema: { type: string }
@@ -1536,6 +2394,7 @@ paths:
         - $ref: "#/components/parameters/Workspace"
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Fields"
         - name: action
           in: query
           schema: { type: string }
@@ -1637,6 +2496,7 @@ paths:
         approval-refused with the refusal verbatim.
       parameters:
         - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/IdempotencyKey"
         - name: approvalId
           in: path
           required: true
@@ -1667,6 +2527,8 @@ paths:
           description: Not an approver of the bound workspace, a service account, or an identity without a k8s mapping (identity-unmapped).
         "409":
           description: Invariant refusal (approval-refused) — superseded, expired, or already decided; detail carries the refusal verbatim.
+        "503":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/sandboxes:
@@ -1735,7 +2597,7 @@ paths:
       - name: name
         in: path
         required: true
-        schema: { type: string, pattern: '^sbx-' }
+        schema: { type: string, pattern: '^sbx-[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$' }
     get:
       tags: [sandboxes]
       summary: Sandbox status relayed from CR conditions
@@ -1771,6 +2633,11 @@ paths:
       operationId: teardownSandbox
       x-required-role: sandbox.write
       parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - name: name
+          in: path
+          required: true
+          schema: { type: string, pattern: '^sbx-[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$' }
         - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "202":
@@ -1821,11 +2688,22 @@ paths:
         Platform-admin only. Creates the cluster registry row and stages its
         one-time bootstrap token (≤ 30 d validity, SHA-256 at rest). The
         token is returned exactly once — stage it in the target namespace
-        as the Agent chart's bootstrap Secret (ADMINISTRATION §6.3).
+        as the Agent chart's bootstrap Secret (ADMINISTRATION §6.3). Quota
+        and ownership scope: pass `?workspace=<name>` to check that
+        workspace's `maxClusters` quota and bind the cluster to it; the CLI
+        (`wftctl`) passes it on registration. When exactly one live workspace
+        exists it is used implicitly; when multiple live workspaces exist and
+        `workspace` is omitted the request is 400 `validation-failed` with a
+        detail instructing the caller to pass `?workspace=<name>` (never a
+        silent global bypass); an unknown workspace is 404.
       operationId: registerCluster
       x-required-role: PA
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
+        - name: workspace
+          in: query
+          description: Workspace name whose `maxClusters` quota applies and to which the cluster is bound. Required when multiple live workspaces exist (missing → 400 validation-failed; `wftctl` passes it).
+          schema: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
       requestBody:
         required: true
         content:
@@ -1839,6 +2717,12 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Cluster" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
   /v1/clusters/{name}:
@@ -1880,6 +2764,8 @@ paths:
         retroactively cut off here — retire the Agent workload separately.
       operationId: deleteCluster
       x-required-role: PA
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       responses:
         "204":
           description: Cluster retired (or already retired).
@@ -2041,6 +2927,147 @@ paths:
           $ref: "#/components/responses/Problem"
         default:
           $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/fleets:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+    get:
+      tags: [fleet]
+      summary: List AgentFleets in the configured Fleet namespace
+      description: |
+        Workspace release-read (`rbac.ActionReleaseRead`). Reads AgentFleet
+        CRs only from `CORE_FLEET_NAMESPACE` (default `weftplane-system`),
+        sorted by name; Core does not create AgentFleets or patch them for
+        placement/routing (its only AgentFleet patch is the key-scoped abort
+        annotation `agents.weftplane.io/fleet-abort` applied by `POST
+        /v1/workspaces/{workspace}/fleets/{name}:abort`, preserving existing
+        annotations). Includes only fleets whose metadata annotation
+        `weftplane.io/workspace` equals the path workspace UUID (mirrored by
+        Fleet from the Core-stamped AgentRelease marker on each reconcile,
+        watch/resync). Fleet's opaque `weftplane.io/release-namespace`
+        annotation names the AgentRelease namespace Fleet resolves; Core
+        preserves it verbatim and does not resolve or validate it. Fleet treats
+        absent/empty as the AgentFleet namespace and fails closed (removing the
+        marker) on invalid DNS-1123 labels. Missing or
+        mismatched markers are unowned/foreign (fail closed, omitted) until
+        Fleet's next reconcile; Core does not backfill AgentFleet markers or
+        provide an async backfill guarantee, and performs no inference from
+        release names, namespaces, `weftplane.io/release-namespace`, or
+        `releaseRef`. 503 `kube-unavailable` when no cluster client is wired.
+      operationId: listWorkspaceFleets
+      x-required-role: V
+      responses:
+        "200":
+          description: Fleet list envelope.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FleetList" }
+        "401":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  /v1/workspaces/{workspace}/fleets/{name}:
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Name"
+    get:
+      tags: [fleet]
+      summary: Read one AgentFleet owned by the workspace
+      description: |
+        Workspace release-read (`rbac.ActionReleaseRead`). Reads only from
+        `CORE_FLEET_NAMESPACE` (default `weftplane-system`). Unknown names
+        are 404; an AgentFleet whose `weftplane.io/workspace` metadata
+        annotation is missing or not equal to the path workspace UUID is
+        unowned/foreign and also 404 (no inference from release names,
+        namespaces, `weftplane.io/release-namespace`, or `releaseRef`). The
+        opaque `weftplane.io/release-namespace` annotation is preserved
+        verbatim (Core does not resolve it; Fleet does); 503 when no cluster
+        client is wired.
+      operationId: getWorkspaceFleet
+      x-required-role: V
+      responses:
+        "200":
+          description: The AgentFleet view when its `weftplane.io/workspace` annotation equals the path workspace UUID; missing/mismatched/foreign fleets are 404.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fleet" }
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
+  "/v1/workspaces/{workspace}/fleets/{name}:abort":
+    parameters:
+      - $ref: "#/components/parameters/RequestId"
+      - $ref: "#/components/parameters/Workspace"
+      - $ref: "#/components/parameters/Name"
+    post:
+      tags: [fleet]
+      summary: Abort an AgentFleet rollout through Core
+      description: |
+        Workspace release-write (`rbac.ActionReleaseWrite`). Reads/aborts
+        AgentFleets only in `CORE_FLEET_NAMESPACE` (default
+        `weftplane-system`). Core does not create AgentFleets or patch them
+        for placement/routing; this route is Core's only AgentFleet patch,
+        applying the key-scoped JSON merge patch of the abort annotation
+        `agents.weftplane.io/fleet-abort` below while preserving existing
+        annotations. Requires the AgentFleet metadata annotation
+        `weftplane.io/workspace` to equal the path workspace UUID;
+        missing/mismatched/foreign fleets are 404 before body read, audit, or
+        mutation (no inference from release names, namespaces,
+        `weftplane.io/release-namespace`, or `releaseRef`). Core reads the
+        Fleet's current generation and applies a key-scoped JSON merge patch
+        setting the abort annotation `agents.weftplane.io/fleet-abort` to
+        `<generation>` (or `<generation>:rollback` when `rollback` is true),
+        preserving existing annotations including Fleet's `weftplane.io/workspace`
+        marker and the opaque `weftplane.io/release-namespace` annotation
+        (Core does not resolve it; Fleet does); Fleet remains the sole status
+        writer. Audits `fleet.abort` write-ahead. 404 unknown fleet, 409
+        apiserver conflict (refetch and retry), 503 kube-unavailable. Honors
+        `Idempotency-Key`.
+      operationId: abortWorkspaceFleet
+      x-required-role: D
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FleetAbortRequest" }
+      responses:
+        "200":
+          description: Abort request stamped; updated AgentFleet view.
+          headers:
+            X-Request-Id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Fleet" }
+        "400":
+          $ref: "#/components/responses/Problem"
+        "403":
+          $ref: "#/components/responses/Problem"
+        "404":
+          $ref: "#/components/responses/Problem"
+        "409":
+          $ref: "#/components/responses/Problem"
+        "503":
+          $ref: "#/components/responses/Problem"
+        default:
+          $ref: "#/components/responses/Problem"
 components:
   securitySchemes:
     bearerAuth:
@@ -2060,7 +3087,7 @@ components:
     IdempotencyKey:
       name: Idempotency-Key
       in: header
-      description: Replays the original result for 24 h on retry (scoped to principal, method, path).
+      description: Replays the original result for 24 h on retry (scoped to principal, method, path, and query string).
       schema: { type: string, maxLength: 255 }
     Cursor:
       name: cursor
@@ -2071,6 +3098,16 @@ components:
       name: limit
       in: query
       schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+    Fields:
+      name: fields
+      in: query
+      description: Comma-separated field projection applied to each list item (e.g. `id,name,status`). Unknown item properties are rejected with 400 `validation-failed`.
+      schema: { type: string }
+    Sort:
+      name: sort
+      in: query
+      description: Sort field over the endpoint's documented allowlist; prefix `-` for descending (e.g. `-createdAt`).
+      schema: { type: string }
     Workspace:
       name: workspace
       in: path
@@ -2257,6 +3294,15 @@ components:
         featureFlags:
           type: object
           additionalProperties: true
+    WorkspaceQuota:
+      type: object
+      additionalProperties: false
+      properties:
+        maxProjects: { type: integer, minimum: 1 }
+        maxReleases: { type: integer, minimum: 0 }
+        maxApiTokens: { type: integer, minimum: 0 }
+        maxWebhookSubscriptions: { type: integer, minimum: 0 }
+        maxClusters: { type: integer, minimum: 0 }
     Workspace:
       type: object
       required: [id, name, status, createdAt]
@@ -2265,17 +3311,11 @@ components:
         name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
         displayName: { type: string, maxLength: 128 }
         status: { type: string, enum: [active, suspended, deleting] }
-        quota:
-          type: object
-          properties:
-            maxProjects: { type: integer, minimum: 1 }
-            maxReleases: { type: integer }
-            maxApiTokens: { type: integer }
-            maxWebhookSubscriptions: { type: integer }
+        quota: { $ref: "#/components/schemas/WorkspaceQuota" }
         settings:
           type: object
           additionalProperties: true
-          description: Workspace settings, e.g. publish.fail-closed (§6.3).
+          description: Workspace settings JSON object, e.g. publish.fail-closed (§6.3).
         createdAt: { type: string, format: date-time, readOnly: true }
         updatedAt: { type: string, format: date-time, readOnly: true }
     WorkspaceCreate:
@@ -2285,23 +3325,24 @@ components:
         name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
         displayName: { type: string, maxLength: 128 }
         quota:
-          type: object
-          properties:
-            maxProjects: { type: integer, minimum: 1 }
-            maxReleases: { type: integer }
-            maxApiTokens: { type: integer }
-            maxWebhookSubscriptions: { type: integer }
+          anyOf:
+            - $ref: "#/components/schemas/WorkspaceQuota"
+            - type: "null"
+          description: Quota limits; null is treated as {} (no limits).
     WorkspacePatch:
       type: object
       properties:
         displayName: { type: string, maxLength: 128 }
         status: { type: string, enum: [active, suspended] }
         quota:
-          type: object
-          additionalProperties: { type: integer }
+          anyOf:
+            - $ref: "#/components/schemas/WorkspaceQuota"
+            - type: "null"
+          description: Quota update; null clears all limits to {}.
         settings:
           type: object
           additionalProperties: true
+          description: Replacement settings JSON object; explicit null and non-object values are rejected with 400.
     WorkspaceList:
       type: object
       required: [items]
@@ -2318,6 +3359,7 @@ components:
         id: { type: string, format: uuid, readOnly: true }
         workspaceId: { type: string, format: uuid, readOnly: true }
         name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        displayName: { type: string, maxLength: 128 }
         namespace:
           type: string
           readOnly: true
@@ -2329,6 +3371,7 @@ components:
       required: [name]
       properties:
         name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$' }
+        displayName: { type: string, maxLength: 128 }
     ProjectList:
       type: object
       required: [items]
@@ -2725,10 +3768,15 @@ components:
               description: sbx-<suffix>; the suffix names the wp-sbx-* namespace.
             annotations:
               type: object
-              description: 'Exactly {"weftplane.io/sandbox": "true"}.'
+              additionalProperties: false
+              description: 'Allowlist: {"weftplane.io/sandbox": "true"} plus optional {"weftplane.release.digest": "sha256:<64 lowercase hex>"} (C9).'
               required: ["weftplane.io/sandbox"]
               properties:
                 "weftplane.io/sandbox": { type: string, enum: ["true"] }
+                "weftplane.release.digest":
+                  type: string
+                  pattern: '^sha256:[a-f0-9]{64}$'
+                  description: Optional release digest stamped by Studio (C9).
         spec:
           type: object
           required: [workspace, project, definitionDigest, definition, ttl, resources, gatewayLease, egressProfile]
@@ -2807,7 +3855,7 @@ components:
         target:
           type: object
           properties:
-            cluster: { type: string, description: T2 routes to Fleet placement; T1 absent-or-management-cluster else 422. }
+            cluster: { type: string, description: 'Non-empty target.cluster is rejected 422 validation-failed in this release; Core writes AgentRelease in the project namespace and does not create AgentFleets or patch them for placement/routing (its only AgentFleet patch is the key-scoped abort annotation agents.weftplane.io/fleet-abort applied by POST /v1/workspaces/{workspace}/fleets/{name}:abort, preserving existing annotations; create the AgentFleet separately). Absent/empty is accepted.' }
             replicas: { type: integer, minimum: 0, maximum: 99 }
         runtime:
           type: object
@@ -3095,6 +4143,244 @@ components:
           items: { $ref: "#/components/schemas/AgentDefinition" }
         nextCursor: { type: [string, "null"] }
         totalEstimate: { type: integer }
+    PublishRequest:
+      type: object
+      required: [type]
+      oneOf:
+        - required: [stagingRef]
+        - required: [artifact]
+      description: |
+        Publish orchestration request. Supply exactly one of `stagingRef`
+        (two-phase Registry session) or `artifact` (inline descriptor and
+        layers staged in Registry, then committed in the same call).
+      properties:
+        type: { type: string, enum: [agent, mcp, skill, prompt] }
+        stagingRef:
+          type: string
+          maxLength: 1024
+          description: Registry publish session id, "<sessionId>#<manifestDigest>", or session URL (optionally with manifestDigest query).
+        artifact: { $ref: "#/components/schemas/PublishInlineArtifact" }
+        channels:
+          type: array
+          maxItems: 32
+          items: { type: string, minLength: 1, maxLength: 128 }
+        expectedVersion: { type: string, maxLength: 1024 }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+    PublishInlineArtifact:
+      type: object
+      required: [name, version, descriptor, layers]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255 }
+        version: { type: string, minLength: 1, maxLength: 1024 }
+        descriptor:
+          type: object
+          additionalProperties: true
+          description: Raw artifact descriptor JSON; original bytes are preserved for Registry specDigest computation.
+        layers:
+          type: array
+          maxItems: 8
+          items: { $ref: "#/components/schemas/PublishInlineLayer" }
+    PublishInlineLayer:
+      type: object
+      required: [mediaType, contentBase64]
+      properties:
+        mediaType: { type: string }
+        contentBase64: { type: string, format: byte }
+    PublishResponse:
+      type: object
+      required: [sessionId, artifactId, versionId, version, digest, releaseDigest, policyState, policyPending]
+      properties:
+        sessionId: { type: string, format: uuid }
+        artifactId: { type: string, format: uuid }
+        versionId: { type: string }
+        version: { type: string }
+        digest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        releaseDigest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        policyState: { type: string, enum: [clear, pending] }
+        policyPending: { type: boolean }
+        decisionId: { type: string }
+        verification: { type: object, additionalProperties: true }
+        validation: { type: object, additionalProperties: true }
+    PublishSessionCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [type, name, version, descriptor]
+      properties:
+        type: { type: string, enum: [agent, mcp, skill, prompt] }
+        name: { type: string, minLength: 1, maxLength: 255 }
+        version: { type: string, minLength: 1, maxLength: 1024 }
+        descriptor:
+          type: object
+          additionalProperties: true
+          description: Raw artifact descriptor JSON; request bytes are forwarded unmodified.
+        channels:
+          type: array
+          items: { type: string, maxLength: 128 }
+    PublishSession:
+      type: object
+      required: [id, workspaceId, artifactKey, version, state, specDigest, requestedBy, createdAt, expiresAt]
+      properties:
+        id: { type: string, format: uuid }
+        workspaceId: { type: string, format: uuid }
+        artifactKey: { type: string }
+        version: { type: string }
+        state: { type: string, enum: [validating, validated, committed, failed, expired] }
+        specDigest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        manifestDigest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+        requestedBy: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        committedAt: { type: string, format: date-time }
+    PublishReport:
+      type: object
+      properties:
+        referrals: { type: object, additionalProperties: true }
+        labels:
+          type: array
+          items: { type: string }
+        channels:
+          type: array
+          items: { type: string }
+    PushPlan:
+      type: object
+      required: [repo, versionTag, maxArtifactBytes, maxLayerBytes, maxLayers]
+      properties:
+        repo: { type: string }
+        versionTag: { type: string }
+        channels:
+          type: array
+          items: { type: string }
+        maxArtifactBytes: { type: integer, format: int64 }
+        maxLayerBytes: { type: integer, format: int64 }
+        maxLayers: { type: integer }
+    PublishSessionCreateResponse:
+      type: object
+      required: [session, report, pushPlan]
+      properties:
+        session: { $ref: "#/components/schemas/PublishSession" }
+        report: { $ref: "#/components/schemas/PublishReport" }
+        pushPlan: { $ref: "#/components/schemas/PushPlan" }
+    PublishSessionEnvelope:
+      type: object
+      required: [session]
+      properties:
+        session: { $ref: "#/components/schemas/PublishSession" }
+    PublishSessionManifestRequest:
+      type: object
+      additionalProperties: false
+      required: [manifestDigest]
+      properties:
+        manifestDigest: { type: string, pattern: '^sha256:[a-f0-9]{64}$' }
+    Event:
+      type: object
+      required: [specversion, id, source, type, dataschema, wefteventversion, time, data]
+      properties:
+        specversion: { type: string, const: "1.0" }
+        id: { type: string, format: uuid }
+        source: { type: string }
+        type: { type: string }
+        subject: { type: string }
+        dataschema: { type: string, format: uri }
+        wefteventversion: { type: integer }
+        time: { type: string, format: date-time }
+        workspaceId: { type: string, format: uuid }
+        data: { type: object, additionalProperties: true }
+    EventList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Event" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    WebhookSubscriptionCreate:
+      type: object
+      required: [endpointUrl, eventTypes]
+      properties:
+        endpointUrl:
+          type: string
+          format: uri
+          description: HTTPS endpoint URL; must resolve to a public address or an address permitted by the configured allowlist/proxy.
+        description: { type: string, maxLength: 1024 }
+        eventTypes:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 256 }
+        eventTypesPrefix:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 256 }
+        schemaVersions:
+          type: array
+          items: { type: integer, enum: [1] }
+          default: [1]
+    WebhookSubscriptionPatch:
+      type: object
+      properties:
+        endpointUrl: { type: string, format: uri }
+        description: { type: string, maxLength: 1024 }
+        eventTypes:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 256 }
+        eventTypesPrefix:
+          type: array
+          maxItems: 100
+          items: { type: string, maxLength: 256 }
+        schemaVersions:
+          type: array
+          items: { type: integer, enum: [1] }
+        status: { type: string, enum: [active, paused] }
+    WebhookSubscription:
+      type: object
+      required: [id, endpointUrl, eventTypes, eventTypesPrefix, schemaVersions, status, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        workspaceId: { type: string, format: uuid, description: Omitted for platform-scope subscriptions. }
+        endpointUrl: { type: string, format: uri }
+        description: { type: string }
+        eventTypes:
+          type: array
+          items: { type: string }
+        eventTypesPrefix:
+          type: array
+          items: { type: string }
+        schemaVersions:
+          type: array
+          items: { type: integer }
+        status: { type: string, enum: [pending_handshake, active, paused, auto_paused] }
+        disabledReason: { type: string }
+        secondaryExpiresAt: { type: string, format: date-time, description: Present during signing-secret rotation overlap. }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        secret:
+          type: string
+          description: HMAC signing secret; returned only on create and rotate.
+    WebhookSubscriptionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/WebhookSubscription" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    WebhookTestQueued:
+      type: object
+      required: [status, eventId]
+      properties:
+        status: { type: string, const: queued }
+        eventId: { type: string, format: uuid }
+    LogTicket:
+      type: object
+      required: [ticket, expiresAt, ttlSeconds]
+      properties:
+        ticket: { type: string, description: Single-use WebSocket ticket; empty on an idempotent replay. }
+        expiresAt: { type: string, format: date-time }
+        ttlSeconds: { type: integer }
     AuditEntry:
       type: object
       required: [id, time, actorType, action, requestId]
@@ -3121,13 +4407,20 @@ components:
         totalEstimate: { type: integer }
     AuditVerify:
       type: object
-      required: [valid, verifiedRows]
+      required: [valid, verifiedRows, interruptedPending, anchored]
       properties:
         valid: { type: boolean }
         headId: { type: [string, "null"], format: uuid }
         headHash: { type: [string, "null"], description: Hex-encoded chain head. }
         verifiedRows: { type: integer }
         lastAnchoredAt: { type: [string, "null"], format: date-time }
+        mode: { type: string, enum: [tail, full], description: Verification mode of the persisted run; omitted on the live full-scan fallback. }
+        brokenAt: { type: [string, "null"], format: uuid, description: First broken audit row id, when chain verification fails. }
+        error: { type: string }
+        interruptedPending: { type: integer, description: Pending audit rows interrupted past the verification threshold. }
+        anchored: { type: boolean, description: Whether the run wrote an audit anchor. }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
     ClusterCreate:
       type: object
       required: [name]
@@ -3202,3 +4495,60 @@ components:
       properties:
         k8sPrincipal: { type: string, maxLength: 255 }
         principalId: { type: string, format: uuid, description: Must be an active iam.users row (not a service account). }
+    Fleet:
+      type: object
+      required: [name, namespace, generation, releaseRef, placement, status]
+      properties:
+        name: { type: string }
+        namespace: { type: string }
+        generation: { type: integer, format: int64 }
+        resourceVersion: { type: string }
+        releaseRef:
+          type: object
+          required: [name]
+          properties:
+            name: { type: string }
+        placement: { type: object, additionalProperties: true }
+        status: { type: object, additionalProperties: true }
+        annotations:
+          type: object
+          additionalProperties: { type: string }
+        createdAt: { type: string, format: date-time }
+    FleetList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/Fleet" }
+        nextCursor: { type: [string, "null"] }
+        totalEstimate: { type: integer }
+    FleetAbortRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        rollback: { type: boolean, default: false }
+    DashboardLinkRequest:
+      type: object
+      additionalProperties: false
+      required: [view]
+      properties:
+        view:
+          type: string
+          enum:
+            - /lens/traces
+            - /lens/usage
+            - /lens/cost
+            - /lens/reconciliation
+            - /lens/deploy-events
+    DashboardLinkResponse:
+      type: object
+      required: [token, expiresAt, workspace, view]
+      properties:
+        token: { type: string, description: 'Compact ES256 JWS for the Console /link?slt= exchange.' }
+        expiresAt: { type: string, format: date-time }
+        workspace: { type: string }
+        view: { type: string }
+        url:
+          type: string
+          description: 'Present only when CORE_CONSOLE_URL is configured; ready-to-open Console /link?slt=… URL.'

@@ -38,6 +38,9 @@ var AddToScheme = SchemeBuilder.AddToScheme
 const (
 	AnnDigest     = "annotations.weftplane.io/digest"
 	AnnDecisionID = "agents.weftplane.io/decision-id"
+	// AnnWorkspace is the Core-owned workspace UUID marker on AgentRelease.
+	// Caller PATCH only writes labels, so the annotation stays authoritative.
+	AnnWorkspace = "weftplane.io/workspace"
 
 	ConditionReady = "Ready"
 )
@@ -45,6 +48,15 @@ const (
 // AnnSandbox is the SandboxRun marker annotation (design-studio §5.1);
 // the value is always "true".
 const AnnSandbox = "weftplane.io/sandbox"
+
+// AnnReleaseDigest carries the published artifact's digest onto the
+// SandboxRun so the Operator can pin the definition's release provenance.
+// Optional; when present it must be a sha256 digest.
+const AnnReleaseDigest = "weftplane.release.digest"
+
+// AnnFleetAbort requests a manual AgentFleet abort; the value is the target
+// generation, optionally suffixed ":rollback".
+const AnnFleetAbort = "agents.weftplane.io/fleet-abort"
 
 // AnnSandboxOwner marks the lease Secret's owning SandboxRun CR name.
 // The Secret lives in the shared weftplane-system namespace with a
@@ -281,6 +293,8 @@ func init() {
 	// type home) — core writes MCPArtifact CRs but does not redefine them.
 	SchemeBuilder.Register(&agentsv1alpha1.MCPArtifact{}, &agentsv1alpha1.MCPArtifactList{})
 	SchemeBuilder.Register(&SandboxRun{}, &SandboxRunList{})
+	// AgentFleet is shared with Fleet/Operator; Core reads and aborts it.
+	SchemeBuilder.Register(&agentsv1alpha1.AgentFleet{}, &agentsv1alpha1.AgentFleetList{})
 }
 
 // SandboxResources are the per-namespace ResourceQuota inputs (design-studio

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -262,32 +263,34 @@ func (s *Server) handleSessionList(w http.ResponseWriter, r *http.Request) {
 		s.unauthenticated(w, r)
 		return
 	}
-	rows := []store.SessionRow{}
-	if p.Type == rbac.SubjectUser {
-		var err error
-		rows, err = s.st.ListUserSessions(r.Context(), p.ID)
-		if err != nil {
-			internal(w, r)
-			return
-		}
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "client", "deviceLabel", "createdAt", "lastRefreshedAt", "expiresAt")
+	if !ok {
+		return
 	}
-	items := make([]sessionJSON, 0, len(rows))
-	for _, sess := range rows {
-		items = append(items, sessionJSON{
+	render := func(sess store.SessionRow) sessionJSON {
+		return sessionJSON{
 			ID:              sess.ID,
 			Client:          sess.Client,
 			DeviceLabel:     sess.Device,
 			CreatedAt:       sess.CreatedAt,
 			LastRefreshedAt: sess.LastRefreshedAt,
 			ExpiresAt:       sess.ExpiresAt,
-		})
+		}
 	}
-	// A1: page plus a null cursor (§5.1 pagination lands later).
-	writeJSON(w, http.StatusOK, struct {
-		Items         []sessionJSON `json:"items"`
-		NextCursor    *string       `json:"nextCursor"`
-		TotalEstimate int           `json:"totalEstimate"`
-	}{Items: items, TotalEstimate: len(items)})
+	if p.Type != rbac.SubjectUser {
+		writeList(w, r, []sessionJSON{}, "", 0)
+		return
+	}
+	out, next, total, err := listWithSort(r, cursor, limit, sortField, desc,
+		func(ctx context.Context, cur string, lim int) ([]store.SessionRow, string, int, error) {
+			return s.st.ListUserSessionsPage(ctx, p.ID, cur, lim)
+		}, render)
+	if err != nil {
+		writeListError(w, r, err)
+		return
+	}
+	writeList(w, r, out, next, total)
 }
 
 // isUUID guards the {sessionId} path value before any ::uuid cast — a

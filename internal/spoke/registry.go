@@ -2,6 +2,8 @@ package spoke
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 )
@@ -88,4 +90,253 @@ func (r *Registry) Get(ctx context.Context, cx Context, path string, query url.V
 // the same reason relay Get uses.
 func (r *Registry) Post(ctx context.Context, cx Context, path, contentType string, body []byte) (int, http.Header, []byte, error) {
 	return r.c.postRaw(ctx, cx, path, contentType, body)
+}
+
+// PublishSession is Registry's two-phase publish session row (C2 §5.2 #5-#8).
+type PublishSession struct {
+	ID             string `json:"id"`
+	WorkspaceID    string `json:"workspaceId"`
+	ArtifactKey    string `json:"artifactKey"`
+	Version        string `json:"version"`
+	State          string `json:"state"`
+	SpecDigest     string `json:"specDigest"`
+	ManifestDigest string `json:"manifestDigest,omitempty"`
+	RequestedBy    string `json:"requestedBy"`
+	CreatedAt      string `json:"createdAt"`
+	ExpiresAt      string `json:"expiresAt"`
+	CommittedAt    string `json:"committedAt,omitempty"`
+}
+
+// PublishVersion is the committed artifact version returned by Registry.
+type PublishVersion struct {
+	ID                string   `json:"id"`
+	ArtifactID        string   `json:"artifactId"`
+	Version           string   `json:"version"`
+	Digest            string   `json:"digest"`
+	ManifestMediaType string   `json:"manifestMediaType"`
+	ConfigDigest      string   `json:"configDigest"`
+	SizeBytes         int64    `json:"sizeBytes"`
+	LayerCount        int      `json:"layerCount"`
+	PublishedBy       string   `json:"publishedBy"`
+	PublishedAt       string   `json:"publishedAt"`
+	PolicyState       string   `json:"policyState"`
+	Channels          []string `json:"channels,omitempty"`
+}
+
+// PublishPrepareResult carries the validation session plus the raw Registry
+// validation report and envelope for the C1 response.
+type PublishPrepareResult struct {
+	Session PublishSession
+	Report  json.RawMessage
+	Raw     json.RawMessage
+}
+
+func decodeRegistryResponse(status int, path string, body []byte, out any) error {
+	if status < 200 || status > 299 {
+		return &StatusError{StatusCode: status, Path: path, Body: body}
+	}
+	if out == nil || len(body) == 0 {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("spoke: decode %s: %w", path, err)
+	}
+	return nil
+}
+
+// mergePublishSession overlays a manifest-attach response onto the session
+// fetched by GET. Registry may answer with a partial session (id/version/
+// state/digests); identity fields such as artifactKey and specDigest must be
+// preserved for Gate identity.
+func mergePublishSession(dst *PublishSession, src PublishSession) {
+	if src.ID != "" {
+		dst.ID = src.ID
+	}
+	if src.WorkspaceID != "" {
+		dst.WorkspaceID = src.WorkspaceID
+	}
+	if src.ArtifactKey != "" {
+		dst.ArtifactKey = src.ArtifactKey
+	}
+	if src.Version != "" {
+		dst.Version = src.Version
+	}
+	if src.State != "" {
+		dst.State = src.State
+	}
+	if src.SpecDigest != "" {
+		dst.SpecDigest = src.SpecDigest
+	}
+	if src.ManifestDigest != "" {
+		dst.ManifestDigest = src.ManifestDigest
+	}
+	if src.RequestedBy != "" {
+		dst.RequestedBy = src.RequestedBy
+	}
+	if src.CreatedAt != "" {
+		dst.CreatedAt = src.CreatedAt
+	}
+	if src.ExpiresAt != "" {
+		dst.ExpiresAt = src.ExpiresAt
+	}
+	if src.CommittedAt != "" {
+		dst.CommittedAt = src.CommittedAt
+	}
+}
+
+// PreparePublish validates/prepares a Registry staging session. The staging
+// ref resolves to a Registry publish session id; when the publisher also
+// reports the pushed manifest digest, Core attaches it to finish the
+// validate leg. Otherwise the session must already be validated.
+func (r *Registry) PreparePublish(ctx context.Context, cx Context, sessionID, manifestDigest string) (PublishPrepareResult, error) {
+	sid := url.PathEscape(sessionID)
+	getPath := "/v1/publish/sessions/" + sid
+	var envelope struct {
+		Session PublishSession  `json:"session"`
+		Report  json.RawMessage `json:"report"`
+	}
+	status, _, body, err := r.c.do(ctx, cx, http.MethodGet, getPath, nil, nil)
+	if err != nil {
+		return PublishPrepareResult{}, err
+	}
+	if err := decodeRegistryResponse(status, getPath, body, &envelope); err != nil {
+		return PublishPrepareResult{}, err
+	}
+	if manifestDigest != "" && envelope.Session.ManifestDigest == "" && envelope.Session.State == "validating" {
+		putPath := getPath + "/manifest"
+		status, _, body, err = r.c.do(ctx, cx, http.MethodPut, putPath,
+			map[string]any{"manifestDigest": manifestDigest}, nil)
+		if err != nil {
+			return PublishPrepareResult{}, err
+		}
+		var attached struct {
+			Session PublishSession  `json:"session"`
+			Report  json.RawMessage `json:"report"`
+		}
+		if err := decodeRegistryResponse(status, putPath, body, &attached); err != nil {
+			return PublishPrepareResult{}, err
+		}
+		mergePublishSession(&envelope.Session, attached.Session)
+		if len(attached.Report) > 0 {
+			envelope.Report = attached.Report
+		}
+	}
+	return PublishPrepareResult{
+		Session: envelope.Session,
+		Report:  envelope.Report,
+		Raw:     append(json.RawMessage(nil), body...),
+	}, nil
+}
+
+// StageInline stages an inline C3 artifact (Registry POST
+// /v1/workspaces/{ws}/publish/stage), returning the validated session and
+// its report. The body is forwarded verbatim so the descriptor's raw bytes
+// keep their config digest.
+func (r *Registry) StageInline(ctx context.Context, cx Context, workspaceID string, body []byte, idempotencyKey string) (PublishPrepareResult, error) {
+	path := "/v1/workspaces/" + url.PathEscape(workspaceID) + "/publish/stage"
+	headers := http.Header{}
+	if idempotencyKey != "" {
+		headers.Set("Idempotency-Key", idempotencyKey)
+	}
+	status, _, raw, err := r.c.doRaw(ctx, cx, http.MethodPost, path, nil, body, "application/json", headers)
+	if err != nil {
+		return PublishPrepareResult{}, err
+	}
+	var envelope struct {
+		Session PublishSession  `json:"session"`
+		Report  json.RawMessage `json:"report"`
+	}
+	if err := decodeRegistryResponse(status, path, raw, &envelope); err != nil {
+		return PublishPrepareResult{}, err
+	}
+	return PublishPrepareResult{Session: envelope.Session, Report: envelope.Report, Raw: append(json.RawMessage(nil), raw...)}, nil
+}
+
+// CreatePublishSessionRaw forwards POST /v1/publish/sessions for the
+// Console/CLI two-phase publish flow, preserving the caller's raw JSON
+// bytes (the descriptor digest is computed over them).
+func (r *Registry) CreatePublishSessionRaw(ctx context.Context, cx Context, workspaceID string, body []byte, contentType string, headers http.Header) (int, http.Header, []byte, error) {
+	path := "/v1/workspaces/" + url.PathEscape(workspaceID) + "/publish/sessions"
+	return r.c.doRaw(ctx, cx, http.MethodPost, path, nil, body, contentType, headers)
+}
+
+// GetPublishSessionRaw forwards GET /v1/publish/sessions/{id}.
+func (r *Registry) GetPublishSessionRaw(ctx context.Context, cx Context, id string) (int, http.Header, []byte, error) {
+	return r.c.doRaw(ctx, cx, http.MethodGet, "/v1/publish/sessions/"+url.PathEscape(id), nil, nil, "", nil)
+}
+
+// PutPublishSessionManifestRaw forwards PUT /v1/publish/sessions/{id}/manifest.
+func (r *Registry) PutPublishSessionManifestRaw(ctx context.Context, cx Context, id string, body []byte, contentType string, headers http.Header) (int, http.Header, []byte, error) {
+	return r.c.doRaw(ctx, cx, http.MethodPut, "/v1/publish/sessions/"+url.PathEscape(id)+"/manifest", nil, body, contentType, headers)
+}
+
+// CancelPublishSessionRaw forwards DELETE /v1/publish/sessions/{id}.
+func (r *Registry) CancelPublishSessionRaw(ctx context.Context, cx Context, id string, headers http.Header) (int, http.Header, []byte, error) {
+	return r.c.doRaw(ctx, cx, http.MethodDelete, "/v1/publish/sessions/"+url.PathEscape(id), nil, nil, "", headers)
+}
+
+// CommitPublish commits a validated Registry publish session. policyPending
+// marks the version policy_state=pending when Gate's pre-check was
+// unavailable (§6.3, S-reg-1.1).
+func (r *Registry) CommitPublish(ctx context.Context, cx Context, sessionID string, policyPending bool, idempotencyKey string) (PublishVersion, error) {
+	path := "/v1/publish/sessions/" + url.PathEscape(sessionID) + "/commit"
+	headers := http.Header{}
+	if idempotencyKey != "" {
+		headers.Set("Idempotency-Key", idempotencyKey)
+	}
+	status, _, body, err := r.c.do(ctx, cx, http.MethodPost, path,
+		map[string]any{"policyPending": policyPending}, headers)
+	if err != nil {
+		return PublishVersion{}, err
+	}
+	var envelope struct {
+		Version PublishVersion `json:"version"`
+	}
+	if err := decodeRegistryResponse(status, path, body, &envelope); err != nil {
+		return PublishVersion{}, err
+	}
+	return envelope.Version, nil
+}
+
+// Tombstone requests Registry tombstones for an artifact/version. Workspace
+// finalize invokes it to make the workspace's artifacts unresolvable (§5.5).
+func (r *Registry) Tombstone(ctx context.Context, cx Context, artifactID, versionID, reason, detail string) error {
+	body := map[string]any{"artifactId": artifactID, "reason": reason, "detail": detail}
+	if versionID != "" {
+		body["versionId"] = versionID
+	}
+	const path = "/v1/admin/tombstones"
+	status, _, raw, err := r.c.do(ctx, cx, http.MethodPost, path, body, nil)
+	if err != nil {
+		return err
+	}
+	return decodeRegistryResponse(status, path, raw, nil)
+}
+
+// UpsertWorkspace mirrors a Core workspace mapping into Registry
+// (PUT /v1/admin/workspaces/{workspaceId}); displayName falls back to name.
+func (r *Registry) UpsertWorkspace(ctx context.Context, cx Context, workspaceID, name, displayName string) error {
+	if displayName == "" {
+		displayName = name
+	}
+	path := "/v1/admin/workspaces/" + url.PathEscape(workspaceID)
+	return r.c.put(ctx, cx, path, map[string]any{"name": name, "displayName": displayName}, nil)
+}
+
+// SetPolicyState sets or clears a version's policy_state (C2 #15); Core uses
+// it when a retrospective publish caveat is evaluated.
+func (r *Registry) SetPolicyState(ctx context.Context, cx Context, artifactID, versionID, state, detail string) (json.RawMessage, error) {
+	const path = "/v1/admin/policy-state"
+	body := map[string]any{"artifactId": artifactID, "versionId": versionID, "policyState": state}
+	if detail != "" {
+		body["detail"] = detail
+	}
+	status, _, raw, err := r.c.do(ctx, cx, http.MethodPost, path, body, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := decodeRegistryResponse(status, path, raw, nil); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }

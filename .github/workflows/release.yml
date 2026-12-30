@@ -1,8 +1,8 @@
 name: release
 
-# Build and push the container image to GHCR on version tags.
-# Phase 6 hardening (deliberately absent): cosign keyless image signing and
-# SBOM attestation attach to this workflow per the platform supply-chain plan.
+# Build and push the container image and Helm chart to GHCR on version tags.
+# Supply chain: keyless cosign signature + CycloneDX SBOM attestation for the
+# image digest, and keyless cosign signature for the OCI chart digest.
 on:
   push:
     tags: ["v*"]
@@ -17,6 +17,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,7 +29,11 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - name: Build and push image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -47,6 +52,23 @@ jobs:
             ghcr.io/weftplane/weftplane-core:${{ github.ref_name }}
             ghcr.io/weftplane/weftplane-core:latest
 
+      - name: Sign image (keyless)
+        run: cosign sign --yes "ghcr.io/weftplane/weftplane-core@${{ steps.build.outputs.digest }}"
+
+      - name: Generate image SBOM (CycloneDX)
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ghcr.io/weftplane/weftplane-core@${{ steps.build.outputs.digest }}
+          format: cyclonedx-json
+          output-file: core-image.cdx.json
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Attest image SBOM (keyless)
+        run: cosign attest --yes --predicate core-image.cdx.json --type cyclonedx "ghcr.io/weftplane/weftplane-core@${{ steps.build.outputs.digest }}"
+
   publish-chart:
     name: Publish Helm chart to GHCR (OCI)
     needs: build-push
@@ -54,6 +76,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,10 +91,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_USER: ${{ github.actor }}
 
+      - name: Log in to GHCR (Docker, for cosign)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - name: Package and push chart
+        id: chart
         run: |
           set -euo pipefail
           ver="${GITHUB_REF_NAME#v}"
           helm lint chart
           helm package chart --version "$ver" --app-version "$ver"
-          helm push "weftplane-core-${ver}.tgz" "oci://ghcr.io/weftplane"
+          out="$(helm push "weftplane-core-${ver}.tgz" "oci://ghcr.io/weftplane" 2>&1)"
+          echo "$out"
+          digest="$(printf '%s\n' "$out" | awk '/^Digest: / {print $2}')"
+          test -n "$digest"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign chart (keyless)
+        run: cosign sign --yes "ghcr.io/weftplane/weftplane-core@${{ steps.chart.outputs.digest }}"

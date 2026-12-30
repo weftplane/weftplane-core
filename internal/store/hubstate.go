@@ -56,6 +56,24 @@ type Cluster struct {
 	CreatedAt             time.Time
 }
 
+// HubConnectionStats returns the connected-agent count and the age in
+// seconds of the oldest unacknowledged desired-state revision across
+// connected clusters (the §9 hub gauges).
+func (s *Store) HubConnectionStats(ctx context.Context) (int, float64, error) {
+	var connected int
+	var lag float64
+	err := s.Pool.QueryRow(ctx, `
+		select
+		  (select count(*) from iam.clusters where status = 'connected' and revoked_at is null),
+		  coalesce((
+		    select extract(epoch from now() - min(d.created_at))
+		      from events.agent_desired_state d
+		      join iam.clusters c on c.id = d.cluster_id
+		     where d.acked_at is null and c.revoked_at is null and c.status = 'connected'
+		  ), 0)::float8`).Scan(&connected, &lag)
+	return connected, lag, err
+}
+
 // RegisterCluster creates the cluster row (POST /v1/clusters, F-fleet-1).
 func (s *Store) RegisterCluster(ctx context.Context, name string, labels json.RawMessage) (Cluster, error) {
 	var c Cluster
@@ -78,20 +96,24 @@ func (s *Store) RegisterCluster(ctx context.Context, name string, labels json.Ra
 // is persisted (§7.1). Atomic because a row-without-token register would
 // 409 every retry with no delete route to recover through. A write-ahead
 // cluster.create audit row rides in the same tx.
-func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration, audit *AuditEntry) (Cluster, error) {
+func (s *Store) RegisterClusterWithBootstrapToken(ctx context.Context, name string, labels json.RawMessage, tokenHash []byte, tokenPrefix, issuedBy string, tokenTTL time.Duration, audit *AuditEntry, workspaceID ...string) (Cluster, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return Cluster{}, err
 	}
 	defer tx.Rollback(ctx)
+	var ws *string
+	if len(workspaceID) > 0 && workspaceID[0] != "" {
+		ws = &workspaceID[0]
+	}
 	var c Cluster
 	err = tx.QueryRow(ctx, `
-		insert into iam.clusters (id, name, labels)
-		values ($1::uuid, $2, coalesce($3, '{}'::jsonb))
+		insert into iam.clusters (id, name, labels, workspace_id)
+		values ($1::uuid, $2, coalesce($3, '{}'::jsonb), $4::uuid)
 		returning id::text, name, status, agent_version, wefteventversion, capabilities,
 		          last_seen_at, last_acked_revision, active_cert_fingerprint,
 		          prev_cert_fingerprint, prev_cert_accepted_until, revoked_at, created_at`,
-		UUIDv7(), name, labels,
+		UUIDv7(), name, labels, ws,
 	).Scan(&c.ID, &c.Name, &c.Status, &c.AgentVersion, &c.Wefteventversion, &c.Capabilities,
 		&c.LastSeenAt, &c.LastAckedRevision, &c.ActiveCertFingerprint,
 		&c.PrevCertFingerprint, &c.PrevCertAcceptedUntil, &c.RevokedAt, &c.CreatedAt)

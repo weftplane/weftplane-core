@@ -96,6 +96,9 @@ func (pw *PolicyWatch) check(ctx context.Context) bool {
 	}
 	for i := range list.Items {
 		vwc := &list.Items[i]
+		if !isGatePolicyWebhook(vwc) {
+			continue
+		}
 		for _, wh := range vwc.Webhooks {
 			if wh.FailurePolicy == nil || *wh.FailurePolicy != admissionv1.Fail {
 				continue
@@ -118,6 +121,14 @@ func (pw *PolicyWatch) check(ctx context.Context) bool {
 		}
 	}
 	return false
+}
+
+// isGatePolicyWebhook pins the probe to Gate's VWC (§7.9): the Operator's
+// own VWC also covers agents.weftplane.io and must never mask Gate's
+// absence in a partial upgrade.
+func isGatePolicyWebhook(vwc *admissionv1.ValidatingWebhookConfiguration) bool {
+	return vwc.Name == "weftplane-gate-policy.weftplane.io" &&
+		vwc.Annotations["weftplane.io/webhook-owner"] == "gate"
 }
 
 // coversAgentReleases matches a CREATE/UPDATE rule on

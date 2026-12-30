@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +30,9 @@ type SnapshotCache struct {
 
 	mu      sync.Mutex
 	entries map[string]snapshot
+
+	hits   atomic.Uint64
+	misses atomic.Uint64
 }
 
 func NewSnapshotCache(src VersionSource, ttl time.Duration) *SnapshotCache {
@@ -51,6 +55,7 @@ func (c *SnapshotCache) Bindings(ctx context.Context, subjectType, subjectID str
 	ent, ok := c.entries[key]
 	c.mu.Unlock()
 	if ok && ent.version == version && time.Now().Before(ent.expires) {
+		c.hits.Add(1)
 		return ent.bindings, nil
 	}
 	b, err := collect(ctx)
@@ -60,5 +65,17 @@ func (c *SnapshotCache) Bindings(ctx context.Context, subjectType, subjectID str
 	c.mu.Lock()
 	c.entries[key] = snapshot{version: version, bindings: b, expires: time.Now().Add(c.TTL)}
 	c.mu.Unlock()
+	c.misses.Add(1)
 	return b, nil
+}
+
+// HitRatio reports the cumulative snapshot cache hit ratio (0..1), 0 before
+// the first decision.
+func (c *SnapshotCache) HitRatio() float64 {
+	h := c.hits.Load()
+	m := c.misses.Load()
+	if h+m == 0 {
+		return 0
+	}
+	return float64(h) / float64(h+m)
 }

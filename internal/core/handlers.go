@@ -6,6 +6,7 @@ import (
 
 	"github.com/weftplane/weftplane-core/internal/httpx"
 	"github.com/weftplane/weftplane-core/internal/rbac"
+	"github.com/weftplane/weftplane-core/internal/store"
 )
 
 // handleWhoami renders §5.2's principal + bindings view.
@@ -29,6 +30,7 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 		ID   string `json:"id"`
 	}
 	type roleRef struct {
+		Name         string `json:"name,omitempty"`
 		CustomRoleID string `json:"customRoleId,omitempty"`
 	}
 	type subjectJSON struct {
@@ -56,7 +58,7 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: b.CreatedAt.UTC().Format(timeRFC3339),
 		}
 		if b.RoleName != nil {
-			bj.Role = *b.RoleName
+			bj.Role = roleRef{Name: *b.RoleName}
 		} else if b.CustomRoleID != nil {
 			bj.Role = roleRef{CustomRoleID: *b.CustomRoleID}
 		}
@@ -66,17 +68,59 @@ func (s *Server) handleWhoami(w http.ResponseWriter, r *http.Request) {
 		}
 		bindings = append(bindings, bj)
 	}
+	quotas := map[string]int64{}
+	var quotaWS *store.Workspace
+	for _, b := range rows {
+		if b.WorkspaceID != nil {
+			if wq, err := s.st.GetWorkspaceByName(r.Context(), *b.WorkspaceID); err == nil {
+				quotaWS = &wq
+				break
+			}
+		}
+	}
+	if quotaWS == nil {
+		if wq, err := s.workspaceQuotaFor(r); err == nil {
+			quotaWS = wq
+		}
+	}
+	if quotaWS != nil {
+		var q map[string]int64
+		if json.Unmarshal(quotaWS.Quota, &q) == nil {
+			if q != nil {
+				quotas = q
+			}
+		}
+	}
+	flags := map[string]any{
+		"oidcConfigured":   s.idp != nil,
+		"policyEnforced":   s.policy != nil && s.policy.Enforced(),
+		"policyOverride":   s.policy != nil && s.policy.overridden,
+		"publish":          true,
+		"events":           true,
+		"webhooks":         s.webhookCipher != nil,
+		"logsStreaming":    s.logSourceMode != "",
+		"auditAnchoring":   s.auditSinkURL != "",
+		"approvals":        s.approvals != nil,
+		"fleetRelay":       s.hub != nil,
+		"corsAllowList":    len(s.corsOrigins) > 0,
+		"trustedProxyHops": s.proxyHops,
+	}
+	for k, v := range s.featureFlags {
+		flags[k] = v
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"principal": principalJSON{Type: p.Type, ID: p.ID},
-		"bindings":  bindings,
+		"principal":    principalJSON{Type: p.Type, ID: p.ID},
+		"bindings":     bindings,
+		"quotas":       quotas,
+		"featureFlags": flags,
 	})
 }
 
 // subjectWire maps storage names to the wire enum (§5.3).
 func subjectWire(t string) string {
-	if t == rbac.SubjectServiceAccount {
-		return "serviceAccount"
+	if t == "serviceAccount" {
+		return rbac.SubjectServiceAccount
 	}
 	return t
 }

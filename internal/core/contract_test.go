@@ -16,14 +16,16 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// specRouteAliases bridges the one documented op Go's ServeMux cannot
+// specRouteAliases bridges the documented ops Go's ServeMux cannot
 // express verbatim: a wildcard may not share a segment with a literal
-// suffix, so `POST /v1/clusters/{name}:rotate-token` is registered as the
-// single-segment pattern `POST /v1/clusters/{clusterAction}` and the
-// handler splits the `:rotate-token` suffix. Both tripwires consult this
-// map so the alias is the only permitted spelling difference.
+// suffix, so `POST /v1/clusters/{name}:rotate-token` and
+// `POST /v1/workspaces/{workspace}/fleets/{name}:abort` are registered as
+// single-segment patterns and the handlers split the action suffix. Both
+// tripwires consult this map so the aliases are the only permitted
+// spelling differences.
 var specRouteAliases = map[string]string{
-	"POST /v1/clusters/{name}:rotate-token": "POST /v1/clusters/{clusterAction}",
+	"POST /v1/clusters/{name}:rotate-token":               "POST /v1/clusters/{clusterAction}",
+	"POST /v1/workspaces/{workspace}/fleets/{name}:abort": "POST /v1/workspaces/{workspace}/fleets/{fleetAction}",
 }
 
 func TestRoutesConformToOpenAPI(t *testing.T) {

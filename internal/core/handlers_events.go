@@ -28,6 +28,7 @@ type cloudEvent struct {
 	ID          string `json:"id"`
 	Source      string `json:"source"`
 	Type        string `json:"type"`
+	Subject     string `json:"subject,omitempty"`
 	DataSchema  string `json:"dataschema"`
 	// design-core.md:612: wefteventversion is INTEGER,
 	// major-only. Gate sends a number — typing it as string made every
@@ -80,7 +81,15 @@ func (s *Server) handleGateEvent(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if _, err := s.st.IngestGateEvent(r.Context(), &store.GateEvent{
+	wsID := ""
+	var dataObj map[string]any
+	if json.Unmarshal(ev.Data, &dataObj) == nil {
+		if v, ok := dataObj["workspaceId"].(string); ok && isUUID(v) {
+			wsID = v
+		}
+	}
+	t, _ := time.Parse(time.RFC3339, ev.Time)
+	_, err = s.st.IngestGateEventWithMirror(r.Context(), &store.GateEvent{
 		ID:              ev.ID,
 		Type:            ev.Type,
 		Source:          ev.Source,
@@ -88,9 +97,14 @@ func (s *Server) handleGateEvent(w http.ResponseWriter, r *http.Request) {
 		WefEventVersion: strconv.Itoa(ev.WefEventVersion),
 		Time:            ev.Time,
 		Data:            ev.Data,
-	}); err != nil {
-		// 500 (not 2xx) is deliberate: gate's cursor stalls and retries —
-		// the durable record outranks delivery progress.
+	}, store.Event{
+		Source: ev.Source, Type: ev.Type, Subject: ev.Subject,
+		DataSchema: ev.DataSchema, WefEventVersion: ev.WefEventVersion,
+		Time: t, WorkspaceID: wsID, Data: ev.Data,
+	})
+	if err != nil {
+		// 500 (not 2xx) is deliberate: gate's cursor stalls and retries, and
+		// the mirrored event commits atomically with the ingress row.
 		internal(w, r)
 		return
 	}

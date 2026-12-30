@@ -213,11 +213,16 @@ func newF4Server(t *testing.T) *f4Fixture {
 
 func f4Request(t *testing.T, f *f4Fixture, artifact map[string]any) *http.Request {
 	t.Helper()
+	return f4RequestWithTarget(t, f, artifact, map[string]any{"replicas": 2})
+}
+
+func f4RequestWithTarget(t *testing.T, f *f4Fixture, artifact, target map[string]any) *http.Request {
+	t.Helper()
 	body, _ := json.Marshal(map[string]any{
 		"project":  f.proj.Name,
 		"name":     "sre",
 		"artifact": artifact,
-		"target":   map[string]any{"replicas": 2},
+		"target":   target,
 	})
 	r := httptest.NewRequest(http.MethodPost, "/v1/workspaces/"+f.ws.Name+"/releases", strings.NewReader(string(body)))
 	r.SetPathValue("workspace", f.ws.Name)
@@ -259,6 +264,116 @@ func TestF4ResolvePrecheckAllow(t *testing.T) {
 	}
 	if rel.Annotations[kube.AnnDecisionID] != "0192-decision" {
 		t.Errorf("decision-id annotation missing: %v", rel.Annotations)
+	}
+	if rel.Annotations[kube.AnnWorkspace] != f.ws.ID {
+		t.Errorf("workspace marker = %q, want %q", rel.Annotations[kube.AnnWorkspace], f.ws.ID)
+	}
+}
+
+func TestF4DeployTargetClusterRejected(t *testing.T) {
+	f := newF4Server(t)
+	artifact := map[string]any{"type": "agent", "name": "sre", "version": "1.2.3"}
+	for _, cluster := range []string{"mgmt", " mgmt ", "   "} {
+		w := httptest.NewRecorder()
+		f.s.handleReleaseCreate(w, f4RequestWithTarget(t, f, artifact,
+			map[string]any{"cluster": cluster, "replicas": 2}))
+		if w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("cluster %q status %d, want 422: %s", cluster, w.Code, w.Body.String())
+		}
+		var p struct {
+			Type   string `json:"type"`
+			Title  string `json:"title"`
+			Status int    `json:"status"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
+			t.Fatalf("decode problem: %v", err)
+		}
+		if p.Type != httpx.ProblemBase+"validation-failed" || p.Status != http.StatusUnprocessableEntity ||
+			p.Title != "target.cluster routing is not supported by Core; create the AgentFleet separately" {
+			t.Errorf("cluster %q problem = %+v", cluster, p)
+		}
+		if _, err := f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre"); !errors.Is(err, ErrCRNotFound) {
+			t.Errorf("cluster %q wrote a release: %v", cluster, err)
+		}
+		var audits int
+		if err := f.s.st.Pool.QueryRow(context.Background(),
+			`select count(*) from events.audit_log where action='release.create' and resource_id=$1`,
+			f.proj.Namespace+"/sre").Scan(&audits); err != nil {
+			t.Fatal(err)
+		}
+		if audits != 0 {
+			t.Errorf("cluster %q wrote %d release.create audit rows", cluster, audits)
+		}
+	}
+
+	// Empty target.cluster stays on the project-namespace AgentRelease path.
+	w := httptest.NewRecorder()
+	f.s.handleReleaseCreate(w, f4RequestWithTarget(t, f, artifact,
+		map[string]any{"cluster": "", "replicas": 2}))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("empty cluster status %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre"); err != nil {
+		t.Fatalf("empty cluster release not written: %v", err)
+	}
+}
+
+func TestF4ReleaseWorkspaceMarkerStampedAndAuthoritative(t *testing.T) {
+	f := newF4Server(t)
+	w := httptest.NewRecorder()
+	f.s.handleReleaseCreate(w, f4Request(t, f, map[string]any{"type": "agent", "name": "sre", "version": "1.2.3"}))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create status %d: %s", w.Code, w.Body.String())
+	}
+	rel, err := f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Annotations[kube.AnnWorkspace] != f.ws.ID {
+		t.Fatalf("created marker = %q, want %q", rel.Annotations[kube.AnnWorkspace], f.ws.ID)
+	}
+
+	// A forged marker must not survive an in-place upsert.
+	rel.Annotations[kube.AnnWorkspace] = store.UUIDv7()
+	if err := f.s.gateway.UpdateRelease(context.Background(), rel); err != nil {
+		t.Fatal(err)
+	}
+	f.s.registry = fakeRegistry(t, "down")
+	pin := map[string]any{
+		"type": "agent", "name": "sre",
+		"digest":     fmt.Sprintf("sha256:%064d", 7),
+		"repository": "ghcr.io/acme/agents/sre",
+	}
+	w = httptest.NewRecorder()
+	f.s.handleReleaseCreate(w, f4Request(t, f, pin))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("upsert status %d: %s", w.Code, w.Body.String())
+	}
+	rel, err = f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Annotations[kube.AnnWorkspace] != f.ws.ID {
+		t.Fatalf("upsert marker = %q, want %q", rel.Annotations[kube.AnnWorkspace], f.ws.ID)
+	}
+
+	// And a forged marker must not survive a pin-move replacement.
+	rel.Annotations[kube.AnnWorkspace] = store.UUIDv7()
+	if err := f.s.gateway.UpdateRelease(context.Background(), rel); err != nil {
+		t.Fatal(err)
+	}
+	pin["digest"] = fmt.Sprintf("sha256:%064d", 9)
+	w = httptest.NewRecorder()
+	f.s.handleReleaseCreate(w, f4Request(t, f, pin))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("replace status %d: %s", w.Code, w.Body.String())
+	}
+	rel, err = f.s.gateway.GetRelease(context.Background(), f.proj.Namespace, "sre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel.Annotations[kube.AnnWorkspace] != f.ws.ID {
+		t.Fatalf("replace marker = %q, want %q", rel.Annotations[kube.AnnWorkspace], f.ws.ID)
 	}
 }
 
@@ -564,6 +679,9 @@ func TestF4ReDeployReplacesMovedPin(t *testing.T) {
 	if rel.Labels["team"] != "sre" || rel.Annotations["example.com/owner"] != "alice" {
 		t.Errorf("caller metadata dropped by replacement: labels=%v annotations=%v", rel.Labels, rel.Annotations)
 	}
+	if rel.Annotations[kube.AnnWorkspace] != f.ws.ID {
+		t.Errorf("workspace marker = %q, want %q", rel.Annotations[kube.AnnWorkspace], f.ws.ID)
+	}
 	var hist []artifactHistoryEntry
 	if ann := rel.Annotations[AnnArtifactHistory]; ann == "" {
 		t.Fatal("history annotation missing after re-deploy")
@@ -867,7 +985,7 @@ func TestUpsertReleaseHistoryCap(t *testing.T) {
 	}
 	existing.Annotations = map[string]string{AnnArtifactHistory: string(raw)}
 
-	rel, err := s.upsertRelease(existing, deployRequest{})
+	rel, err := s.upsertRelease(existing, deployRequest{}, store.UUIDv7())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -922,7 +1040,7 @@ func TestUpsertReleaseHistoryBudgetReservesOtherAnnotations(t *testing.T) {
 		AnnArtifactHistory: string(raw),
 	}
 
-	rel, err := s.upsertRelease(existing, deployRequest{})
+	rel, err := s.upsertRelease(existing, deployRequest{}, store.UUIDv7())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +1083,7 @@ func TestUpsertReleaseHistoryBudgetRefuses(t *testing.T) {
 	}
 	wantDigest, wantHistory := existing.Spec.Artifact.Digest, existing.Annotations[AnnArtifactHistory]
 
-	if _, err := s.upsertRelease(existing, deployRequest{}); !errors.Is(err, ErrHistoryBudgetExhausted) {
+	if _, err := s.upsertRelease(existing, deployRequest{}, store.UUIDv7()); !errors.Is(err, ErrHistoryBudgetExhausted) {
 		t.Fatalf("err %v, want ErrHistoryBudgetExhausted (budget leaves no room for even one entry)", err)
 	}
 	if existing.Spec.Artifact.Digest != wantDigest || existing.Annotations[AnnArtifactHistory] != wantHistory {

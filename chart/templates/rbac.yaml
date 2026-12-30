@@ -1,11 +1,11 @@
 {{- if .Values.rbac.create }}
 # Least privilege for the C4 gateway (frozen-CR CRUD over project
 # namespaces — AgentRelease, AgentDefinition, and MCPArtifact), the §7.9
-# policy watch (VWC list), and the fleet projector's AgentFleet watch
-# (read-only — Fleet is the CR's writer). No
-# cluster-wide secrets and no subresources beyond status reads the
-# informer cache performs; the one Secret Core may touch rides the
-# namespaced Role below.
+# policy watch (VWC list), and the AgentFleet read/abort surface: Fleet
+# remains the sole status writer, while Core gets patch only to stamp
+# agents.weftplane.io/fleet-abort via a key-scoped merge patch. No cluster-wide secrets and no
+# subresources beyond status reads the informer cache performs; the one
+# Secret Core may touch rides the namespaced Role below.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -18,7 +18,7 @@ rules:
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [agents.weftplane.io]
     resources: [agentfleets]
-    verbs: [get, list, watch]
+    verbs: [get, list, watch, patch]
   - apiGroups: [admissionregistration.k8s.io]
     resources: [validatingwebhookconfigurations]
     verbs: [get, list, watch]

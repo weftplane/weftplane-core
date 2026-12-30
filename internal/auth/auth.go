@@ -108,6 +108,28 @@ func (s *Signer) mintTTL(subject, typ, session string, now time.Time, ttl time.D
 	return signing + "." + base64URL(rawSignature(sig)), nil
 }
 
+// SignJWS signs arbitrary claims as a compact ES256 JWS with the active kid.
+func (s *Signer) SignJWS(claims any) (string, error) {
+	if s == nil || s.key == nil || s.KID == "" {
+		return "", errors.New("auth: signer unavailable")
+	}
+	header, err := json.Marshal(map[string]string{"alg": "ES256", "typ": "JWT", "kid": s.KID})
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signing := base64URL(header) + "." + base64URL(payload)
+	digest := sha256.Sum256([]byte(signing))
+	sig, err := ecdsa.SignASN1(rand.Reader, s.key, digest[:])
+	if err != nil {
+		return "", fmt.Errorf("auth: sign: %w", err)
+	}
+	return signing + "." + base64URL(rawSignature(sig)), nil
+}
+
 // Verify checks alg/kid, signature, audience and expiry; returns claims.
 func Verify(keysets []VerifyKey, token string, now time.Time) (Claims, error) {
 	parts := strings.Split(token, ".")

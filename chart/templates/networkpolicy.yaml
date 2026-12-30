@@ -1,0 +1,77 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $ing := .Values.networkPolicy.ingress -}}
+{{- $eg := .Values.networkPolicy.egress -}}
+{{- $publicFrom := list -}}
+{{- range $ing.publicAllowFrom | default list -}}
+{{- $publicFrom = append $publicFrom . -}}
+{{- end -}}
+{{- range $ing.publicCIDRs | default list -}}
+{{- $publicFrom = append $publicFrom (dict "ipBlock" (dict "cidr" .)) -}}
+{{- end -}}
+{{- range $ing.inClusterAllowFrom | default list -}}
+{{- $publicFrom = append $publicFrom . -}}
+{{- end -}}
+{{- $internalFrom := list -}}
+{{- if $ing.internalSameNamespace -}}
+{{- $internalFrom = append $internalFrom (dict "podSelector" (dict)) -}}
+{{- end -}}
+{{- range $ing.internalAllowFrom | default list -}}
+{{- $internalFrom = append $internalFrom . -}}
+{{- end -}}
+{{- range $ing.agentCIDRs | default list -}}
+{{- $internalFrom = append $internalFrom (dict "ipBlock" (dict "cidr" .)) -}}
+{{- end -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weftplane-core.fullname" . }}
+  labels:
+    {{- include "weftplane-core.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weftplane-core.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.containerPort }}
+      {{- with $publicFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if $internalFrom }}
+    - from:
+        {{- toYaml $internalFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.internalPort }}
+    {{- end }}
+    {{- with $ing.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  egress:
+    {{- if $eg.dns }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+    {{- with $eg.allowedPorts }}
+    - ports:
+        {{- range . }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- with $eg.extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

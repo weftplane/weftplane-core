@@ -282,3 +282,40 @@ func (v *OIDCVerifier) discoverLocked(ctx context.Context) error {
 	v.jwksURI = doc.JWKSURI
 	return nil
 }
+
+// StartBackground runs the post-GA JWKS refresher: fetch pacing is fully
+// decoupled from the request path, one cycle per ttl. A failed cycle
+// consumes the boundary (stale keys keep verifying) and the next tick
+// retries; request-path Verify calls still obey the same TTL gate.
+func (v *OIDCVerifier) StartBackground(ctx context.Context) {
+	if v == nil || v.Issuer == "" {
+		return
+	}
+	go func() {
+		t := time.NewTicker(v.ttl)
+		defer t.Stop()
+		v.backgroundCycle(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				v.backgroundCycle(ctx)
+			}
+		}
+	}()
+}
+
+func (v *OIDCVerifier) backgroundCycle(ctx context.Context) {
+	c, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.fetched.Add(v.ttl).After(v.now()) && len(v.keys) > 0 {
+		return
+	}
+	if err := v.refreshLocked(c); err != nil {
+		v.fetched = v.now()
+		return
+	}
+}

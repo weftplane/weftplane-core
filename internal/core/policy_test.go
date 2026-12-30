@@ -11,7 +11,7 @@ import (
 
 func vwc(fail admissionv1.FailurePolicyType, rules []admissionv1.RuleWithOperations) *admissionv1.ValidatingWebhookConfiguration {
 	return &admissionv1.ValidatingWebhookConfiguration{
-		ObjectMeta: metav1.ObjectMeta{Name: "weftplane-gate-policy.weftplane.io"},
+		ObjectMeta: metav1.ObjectMeta{Name: "weftplane-gate-policy.weftplane.io", Annotations: map[string]string{"weftplane.io/webhook-owner": "gate"}},
 		Webhooks: []admissionv1.ValidatingWebhook{{
 			Name:          "gate.weftplane.io",
 			FailurePolicy: &fail,

@@ -14,23 +14,36 @@ import (
 type fakeIdem struct {
 	claim     func(context.Context, []byte, []byte) (*store.Replay, error)
 	completed []struct {
-		key    []byte
-		status int
-		body   []byte
+		key         []byte
+		status      int
+		body        []byte
+		contentType string
 	}
+	released    [][]byte
+	completeErr error
+	releaseErr  error
 }
 
 func (f *fakeIdem) ClaimIdempotent(_ context.Context, key, req []byte) (*store.Replay, error) {
 	return f.claim(context.Background(), key, req)
 }
 
-func (f *fakeIdem) CompleteIdempotent(_ context.Context, key []byte, status int, body []byte) error {
+func (f *fakeIdem) CompleteIdempotent(_ context.Context, key []byte, status int, body []byte, contentType string) error {
+	if f.completeErr != nil {
+		return f.completeErr
+	}
 	f.completed = append(f.completed, struct {
-		key    []byte
-		status int
-		body   []byte
-	}{key, status, body})
+		key         []byte
+		status      int
+		body        []byte
+		contentType string
+	}{key, status, body, contentType})
 	return nil
+}
+
+func (f *fakeIdem) ReleaseIdempotent(_ context.Context, key []byte) error {
+	f.released = append(f.released, append([]byte(nil), key...))
+	return f.releaseErr
 }
 
 func idemServer(t *testing.T, f *fakeIdem) *Server {

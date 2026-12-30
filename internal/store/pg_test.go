@@ -398,7 +398,7 @@ func TestPGClaimIdempotent(t *testing.T) {
 		t.Fatalf("reused key = %v, want ErrKeyReuse", err)
 	}
 
-	if err := st.CompleteIdempotent(ctx, key, 201, []byte(`{"id":"x"}`)); err != nil {
+	if err := st.CompleteIdempotent(ctx, key, 201, []byte(`{"id":"x"}`), "application/json"); err != nil {
 		t.Fatalf("complete: %v", err)
 	}
 	r, err = st.ClaimIdempotent(ctx, key, req1)

@@ -9,24 +9,30 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"sort"
 	"strings"
 	"time"
 
+	agentsv1alpha1 "github.com/weftplane/weftplane-operator/api/v1alpha1"
+
 	"github.com/weftplane/weftplane-core/internal/auth"
 	"github.com/weftplane/weftplane-core/internal/httpx"
+	"github.com/weftplane/weftplane-core/internal/kube"
 	"github.com/weftplane/weftplane-core/internal/rbac"
 	"github.com/weftplane/weftplane-core/internal/store"
 )
 
-// fleetRoutes registers the §6.6 cluster surface: registry mutation is a
-// platform act, so writes gate at platform-scope iam.write. The list reads
-// the same family — clusters are platform-level targets (§6.2 step 2) and
-// iam has no read action, so visibility is a platform-admin act too.
+// fleetRoutes registers the §6.6 cluster surface and the workspace-scoped
+// AgentFleet read/abort surface. Cluster registry mutation is a platform act
+// gated at platform-scope iam.write; fleets gate at workspace release
+// read/write, and abort is Core-mediated so Fleet never receives direct
+// caller CR patches.
 func (s *Server) fleetRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /v1/clusters", s.require(rbac.ActionIAMWrite, platformTarget, s.handleClusterList))
 	mux.HandleFunc("POST /v1/clusters", s.require(rbac.ActionIAMWrite, platformTarget, s.idempotent(s.handleClusterCreate)))
 	mux.HandleFunc("GET /v1/clusters/{name}", s.require(rbac.ActionIAMWrite, platformTarget, s.handleClusterGet))
-	mux.HandleFunc("DELETE /v1/clusters/{name}", s.require(rbac.ActionIAMWrite, platformTarget, s.handleClusterDelete))
+	mux.HandleFunc("DELETE /v1/clusters/{name}", s.require(rbac.ActionIAMWrite, platformTarget, s.idempotent(s.handleClusterDelete)))
 	// ServeMux wildcards must occupy a whole segment, so the documented
 	// /v1/clusters/{name}:rotate-token path matches as one segment and the
 	// suffix is split in the handler.
@@ -34,6 +40,10 @@ func (s *Server) fleetRoutes(mux routeRegistrar) {
 	mux.HandleFunc("GET /v1/clusters/{name}/identity_mappings", s.require(rbac.ActionIAMWrite, platformTarget, s.handleIdentityMappingList))
 	mux.HandleFunc("POST /v1/clusters/{name}/identity_mappings", s.require(rbac.ActionIAMWrite, platformTarget, s.idempotent(s.handleIdentityMappingUpsert)))
 	mux.HandleFunc("DELETE /v1/clusters/{name}/identity_mappings/{principal}", s.require(rbac.ActionIAMWrite, platformTarget, s.idempotent(s.handleIdentityMappingDelete)))
+
+	mux.HandleFunc("GET /v1/workspaces/{workspace}/fleets", s.authenticated(s.handleFleetList))
+	mux.HandleFunc("GET /v1/workspaces/{workspace}/fleets/{name}", s.authenticated(s.handleFleetGet))
+	mux.HandleFunc("POST /v1/workspaces/{workspace}/fleets/{fleetAction}", s.authenticated(s.idempotent(s.handleFleetAbort)))
 }
 
 const (
@@ -129,13 +139,43 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	ws, err := s.workspaceQuotaFor(r)
+	if err != nil {
+		switch {
+		case errors.Is(err, errWorkspaceQuotaScope):
+			httpx.WriteProblem(w, r, httpx.Problem{
+				Type: "validation-failed", Title: "Workspace scope required",
+				Detail: "Pass ?workspace=<name> when multiple workspaces exist so maxClusters is scoped.",
+				Status: http.StatusBadRequest,
+			})
+		case errors.Is(err, errWorkspaceQuotaUnknown):
+			httpx.WriteProblem(w, r, httpx.Problem{
+				Type: "not-found", Title: "Workspace not found", Status: http.StatusNotFound,
+			})
+		default:
+			internal(w, r)
+		}
+		return
+	}
+	wsID := ""
+	if ws != nil {
+		wsID = ws.ID
+		n, err := s.st.CountClustersInWorkspace(r.Context(), wsID)
+		if err != nil {
+			internal(w, r)
+			return
+		}
+		if !s.checkQuota(w, r, ws, int64(n), "maxClusters", "max_clusters") {
+			return
+		}
+	}
 	token, hash, err := auth.NewPrefixedToken(agentBootstrapTokenPrefix)
 	if err != nil {
 		internal(w, r)
 		return
 	}
 	audit := &store.AuditEntry{ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r)}
-	c, err := s.st.RegisterClusterWithBootstrapToken(r.Context(), req.Name, labels, hash, agentBootstrapTokenPrefix, p.ID, agentBootstrapTokenTTL, audit)
+	c, err := s.st.RegisterClusterWithBootstrapToken(r.Context(), req.Name, labels, hash, agentBootstrapTokenPrefix, p.ID, agentBootstrapTokenTTL, audit, wsID)
 	if err != nil {
 		// AppendTx assigned audit.ID inside the transaction that just
 		// rolled back, so there is no row to settle: clear it and let
@@ -155,6 +195,13 @@ func (s *Server) handleClusterCreate(w http.ResponseWriter, r *http.Request) {
 		labels = json.RawMessage("{}")
 	}
 	s.completeAudit(r.Context(), audit, "success", nil)
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventClusterRegistered, Subject: c.ID, WorkspaceID: wsID,
+		Data: mustJSON(map[string]any{
+			"clusterId": c.ID, "name": c.Name, "status": c.Status,
+			"labels": labels, "createdAt": c.CreatedAt.UTC().Format(timeRFC3339),
+		}),
+	})
 	writeJSON(w, http.StatusCreated, clusterRegistered{
 		ID: c.ID, Name: c.Name, Status: c.Status, Labels: labels,
 		BootstrapToken: token, CreatedAt: c.CreatedAt.UTC().Format(timeRFC3339),
@@ -390,4 +437,196 @@ func (s *Server) handleIdentityMappingDelete(w http.ResponseWriter, r *http.Requ
 	}
 	// 204 either way: absent is a no-op with no audit row.
 	w.WriteHeader(http.StatusNoContent)
+}
+
+var fleetNameRE = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+
+type fleetJSON struct {
+	Name            string                          `json:"name"`
+	Namespace       string                          `json:"namespace"`
+	Generation      int64                           `json:"generation"`
+	ResourceVersion string                          `json:"resourceVersion,omitempty"`
+	ReleaseRef      agentsv1alpha1.LocalObjectRef   `json:"releaseRef"`
+	Placement       agentsv1alpha1.Placement        `json:"placement"`
+	Status          agentsv1alpha1.AgentFleetStatus `json:"status"`
+	Annotations     map[string]string               `json:"annotations,omitempty"`
+	CreatedAt       string                          `json:"createdAt,omitempty"`
+}
+
+func (s *Server) fleetNamespaceOrDefault() string {
+	if s.fleetNamespace != "" {
+		return s.fleetNamespace
+	}
+	return "weftplane-system"
+}
+
+func renderFleet(f agentsv1alpha1.AgentFleet) fleetJSON {
+	createdAt := ""
+	if !f.CreationTimestamp.IsZero() {
+		createdAt = f.CreationTimestamp.UTC().Format(time.RFC3339)
+	}
+	return fleetJSON{
+		Name: f.Name, Namespace: f.Namespace, Generation: f.Generation,
+		ResourceVersion: f.ResourceVersion, ReleaseRef: f.Spec.ReleaseRef,
+		Placement: f.Spec.Placement, Status: f.Status,
+		Annotations: f.Annotations, CreatedAt: createdAt,
+	}
+}
+
+// fleetOwnedByWorkspace enforces the Fleet-mirrored workspace ownership
+// marker. AgentFleet metadata annotation weftplane.io/workspace is the sole
+// authority: missing or mismatched markers are unowned (fail closed), with no
+// inference from release names, namespaces, or releaseRef. Fleet's opaque
+// weftplane.io/release-namespace annotation is preserved but never resolved
+// or used for ownership by Core.
+func fleetOwnedByWorkspace(workspaceID string, fleet *agentsv1alpha1.AgentFleet) bool {
+	return fleet != nil && fleet.Annotations[kube.AnnWorkspace] == workspaceID
+}
+
+func fleetNotFound(w http.ResponseWriter, r *http.Request) {
+	httpx.WriteProblem(w, r, httpx.Problem{
+		Type: "not-found", Title: "Fleet not found", Status: http.StatusNotFound,
+	})
+}
+
+func (s *Server) resolveFleetName(w http.ResponseWriter, r *http.Request, raw string) (string, bool) {
+	if raw == "" || len(raw) > 253 || !fleetNameRE.MatchString(raw) {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "not-found", Title: "Fleet not found", Status: http.StatusNotFound,
+		})
+		return "", false
+	}
+	return raw, true
+}
+
+func (s *Server) handleFleetList(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.resolveWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if !s.authorize(w, r, rbac.ActionReleaseRead, rbac.Target{WorkspaceID: ws.ID, Kind: "fleet"}) {
+		return
+	}
+	ns := s.fleetNamespaceOrDefault()
+	fleets, err := s.gateway.ListAgentFleets(r.Context(), ns)
+	if err != nil {
+		s.writeProblemKube(w, r, err)
+		return
+	}
+	filtered := make([]agentsv1alpha1.AgentFleet, 0, len(fleets))
+	for i := range fleets {
+		if fleetOwnedByWorkspace(ws.ID, &fleets[i]) {
+			filtered = append(filtered, fleets[i])
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Name < filtered[j].Name })
+	items := make([]fleetJSON, 0, len(filtered))
+	for _, f := range filtered {
+		items = append(items, renderFleet(f))
+	}
+	writeList(w, r, items, "", len(items))
+}
+
+func (s *Server) handleFleetGet(w http.ResponseWriter, r *http.Request) {
+	ws, ok := s.resolveWorkspace(w, r)
+	if !ok {
+		return
+	}
+	name, ok := s.resolveFleetName(w, r, r.PathValue("name"))
+	if !ok {
+		return
+	}
+	ns := s.fleetNamespaceOrDefault()
+	if !s.authorize(w, r, rbac.ActionReleaseRead, rbac.Target{
+		WorkspaceID: ws.ID, Kind: "fleet", ResourceID: ns + "/" + name,
+	}) {
+		return
+	}
+	fleet, err := s.gateway.GetAgentFleet(r.Context(), ns, name)
+	if err != nil {
+		s.writeProblemKube(w, r, err)
+		return
+	}
+	if !fleetOwnedByWorkspace(ws.ID, fleet) {
+		fleetNotFound(w, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, renderFleet(*fleet))
+}
+
+func decodeFleetAbort(data []byte) (bool, error) {
+	var req struct {
+		Rollback bool `json:"rollback"`
+	}
+	if err := strictUnmarshal(data, &req); err != nil {
+		return false, err
+	}
+	return req.Rollback, nil
+}
+
+func (s *Server) handleFleetAbort(w http.ResponseWriter, r *http.Request) {
+	action := r.PathValue("fleetAction")
+	name, ok := strings.CutSuffix(action, ":abort")
+	if !ok {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "not-found", Title: "Unknown fleet action", Status: http.StatusNotFound,
+		})
+		return
+	}
+	ws, ok := s.resolveWorkspace(w, r)
+	if !ok {
+		return
+	}
+	if name, ok = s.resolveFleetName(w, r, name); !ok {
+		return
+	}
+	ns := s.fleetNamespaceOrDefault()
+	target := rbac.Target{WorkspaceID: ws.ID, Kind: "fleet", ResourceID: ns + "/" + name}
+	if !s.authorize(w, r, rbac.ActionReleaseWrite, target) {
+		return
+	}
+	fleet, err := s.gateway.GetAgentFleet(r.Context(), ns, name)
+	if err != nil {
+		s.writeProblemKube(w, r, err)
+		return
+	}
+	if !fleetOwnedByWorkspace(ws.ID, fleet) {
+		fleetNotFound(w, r)
+		return
+	}
+	body, ok := readBoundedRaw(w, r, maxBodyJSON)
+	if !ok {
+		return
+	}
+	rollback, err := decodeFleetAbort(body)
+	if err != nil {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid body",
+			Detail: "expected {\"rollback\": bool}", Status: http.StatusBadRequest,
+		})
+		return
+	}
+	p, _ := principalOf(r)
+	payload := s.auditPayload(r.Context(), p, rbac.ActionReleaseWrite, target,
+		mustJSON(map[string]any{"name": name, "namespace": ns, "rollback": rollback}))
+	audit := &store.AuditEntry{
+		ActorType: p.Type, ActorID: p.ID, WorkspaceID: ws.ID,
+		Action: "fleet.abort", ResourceType: "fleet", ResourceID: ns + "/" + name,
+		RequestID: httpx.RequestID(r), Payload: payload,
+	}
+	if err := s.st.Append(r.Context(), audit); err != nil {
+		internal(w, r)
+		return
+	}
+	updated, err := s.gateway.AbortAgentFleet(r.Context(), ns, name, rollback)
+	if err != nil {
+		s.completeAudit(r.Context(), audit, "failure", err)
+		s.writeProblemKube(w, r, err)
+		return
+	}
+	s.completeAuditDetail(r.Context(), audit, "success", mustJSON(map[string]any{
+		"generation": updated.Generation, "rollback": rollback,
+		"annotation": updated.Annotations[kube.AnnFleetAbort],
+	}))
+	writeJSON(w, http.StatusOK, renderFleet(*updated))
 }

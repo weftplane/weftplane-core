@@ -35,7 +35,7 @@ import (
 	"github.com/weftplane/weftplane-core/internal/store"
 )
 
-const sandboxTestDef = `{"schemaVersion":1,"name":"sre-triage"}`
+const sandboxTestDef = `{"name":"sre-triage","schemaVersion":1}`
 
 func sandboxDefDigest(def string) string {
 	sum := sha256.Sum256([]byte(def))
@@ -746,6 +746,55 @@ func TestSandboxProvisionLeaseConflict(t *testing.T) {
 	}
 	if string(secret.Data["token"]) != "wfp_sbx_lease_synthetic_aaaaaaaaaaaaaaaa" {
 		t.Fatalf("victim lease rotated: %q", secret.Data["token"])
+	}
+}
+
+// TestSandboxReleaseDigestAnnotation covers the C9 carrier annotation: a
+// valid sha256 digest is accepted and persisted; malformed digests and
+// unknown annotations are refused by the allowlist.
+func TestSandboxReleaseDigestAnnotation(t *testing.T) {
+	h := sandboxSetup(t)
+	ctx := context.Background()
+	digest := "sha256:" + strings.Repeat("0123456789abcdef", 4)
+
+	cr := sandboxCRMap(h.ws.Name, "sbx-release-digest", sandboxTestDef)
+	cr["metadata"].(map[string]any)["annotations"] = map[string]string{
+		kube.AnnSandbox: "true", kube.AnnReleaseDigest: digest,
+	}
+	w := h.do(t, http.MethodPost, "/v1/sandboxes", provisionBody(cr, sandboxTestToken), h.author)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("valid release digest: %d %s", w.Code, w.Body.String())
+	}
+	written := &kube.SandboxRun{}
+	if err := h.cl.Get(ctx, types.NamespacedName{Namespace: kube.SandboxSystemNamespace, Name: "sbx-release-digest"}, written); err != nil {
+		t.Fatal(err)
+	}
+	if got := written.Annotations[kube.AnnReleaseDigest]; got != digest {
+		t.Fatalf("release digest annotation = %q, want %q", got, digest)
+	}
+
+	for _, bad := range []string{
+		"sha256:xyz",
+		"sha512:" + strings.Repeat("a", 64),
+		"sha256:" + strings.Repeat("A", 64),
+	} {
+		cr := sandboxCRMap(h.ws.Name, "sbx-release-bad", sandboxTestDef)
+		cr["metadata"].(map[string]any)["annotations"] = map[string]string{
+			kube.AnnSandbox: "true", kube.AnnReleaseDigest: bad,
+		}
+		w := h.do(t, http.MethodPost, "/v1/sandboxes", provisionBody(cr, sandboxTestToken), h.author)
+		if w.Code != http.StatusUnprocessableEntity {
+			t.Errorf("bad release digest %q: %d %s", bad, w.Code, w.Body.String())
+		}
+	}
+
+	cr = sandboxCRMap(h.ws.Name, "sbx-release-extra", sandboxTestDef)
+	cr["metadata"].(map[string]any)["annotations"] = map[string]string{
+		kube.AnnSandbox: "true", "unexpected.example/key": "value",
+	}
+	w = h.do(t, http.MethodPost, "/v1/sandboxes", provisionBody(cr, sandboxTestToken), h.author)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown annotation: %d %s", w.Code, w.Body.String())
 	}
 }
 

@@ -57,7 +57,11 @@ func newIAMFixture(t *testing.T, quota []byte) *iamFixture {
 	if err := st.BumpRBACVersion(ctx); err != nil {
 		t.Fatalf("bump rbac version: %v", err)
 	}
-	f.s = &Server{st: st, idem: st, bindings: rbac.NewSnapshotCache(st, time.Second), log: nil}
+	testCipher, err := newWebhookCipher([]byte("iam-fixture-webhook-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.s = &Server{st: st, idem: st, bindings: rbac.NewSnapshotCache(st, time.Second), webhookCipher: testCipher, log: nil}
 	mux := http.NewServeMux()
 	f.s.routes(mux)
 	f.handler = httpx.Middleware(defaultCachePrefixes()...)(httpx.Recover(nil)(mux))
@@ -265,6 +269,74 @@ func TestIAMProjectLifecycle(t *testing.T) {
 	}
 	if w := iamDo(f, t, http.MethodGet, base+"/alpha", "", f.admin); w.Code != http.StatusNotFound {
 		t.Errorf("get deleted = %d, want 404", w.Code)
+	}
+}
+
+func TestIAMProjectMutationsRequireProjectCreate(t *testing.T) {
+	f := newIAMFixture(t, nil)
+	wsBase := "/v1/workspaces/" + f.ws.Name
+	projBase := wsBase + "/projects"
+	createRole := func(name, action string) string {
+		w := iamDo(f, t, http.MethodPost, wsBase+"/roles",
+			`{"name":"`+name+`","rules":[{"action":"`+action+`","effect":"allow"}]}`, f.admin)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("create role %s: %d %s", name, w.Code, w.Body.String())
+		}
+		id, _ := iamJSON(t, w)["id"].(string)
+		if id == "" {
+			t.Fatalf("role %s missing id", name)
+		}
+		return id
+	}
+	bindRole := func(roleID, userID string) {
+		w := iamDo(f, t, http.MethodPost, wsBase+"/role_bindings",
+			`{"scope":"workspace","role":{"customRoleId":"`+roleID+`"},"subject":`+fmt.Sprintf(iamSubj, userID)+`}`, f.admin)
+		if w.Code != http.StatusCreated {
+			t.Fatalf("bind role %s: %d %s", roleID, w.Code, w.Body.String())
+		}
+	}
+
+	mutatorRole := createRole("project-mutator", "project.create")
+	mutator := store.UUIDv7()
+	bindRole(mutatorRole, mutator)
+
+	if w := iamDo(f, t, http.MethodPost, projBase, `{"name":"custom-proj"}`, mutator); w.Code != http.StatusCreated {
+		t.Fatalf("project.create create: %d %s", w.Code, w.Body.String())
+	}
+	if w := iamDo(f, t, http.MethodPatch, projBase+"/custom-proj", `{"displayName":"Custom"}`, mutator); w.Code != http.StatusOK {
+		t.Fatalf("project.create patch: %d %s", w.Code, w.Body.String())
+	}
+	if w := iamDo(f, t, http.MethodDelete, projBase+"/custom-proj", "", mutator); w.Code != http.StatusNoContent {
+		t.Fatalf("project.create delete: %d %s", w.Code, w.Body.String())
+	}
+
+	otherRole := createRole("release-only", "release.write")
+	other := store.UUIDv7()
+	bindRole(otherRole, other)
+
+	iamMakeProject(f, t, "protected")
+	if w := iamDo(f, t, http.MethodPost, projBase, `{"name":"denied-proj"}`, other); w.Code != http.StatusForbidden {
+		t.Errorf("non-project role create = %d, want 403", w.Code)
+	}
+	if w := iamDo(f, t, http.MethodPatch, projBase+"/protected", `{"displayName":"Nope"}`, other); w.Code != http.StatusForbidden {
+		t.Errorf("non-project role patch = %d, want 403", w.Code)
+	}
+	if w := iamDo(f, t, http.MethodDelete, projBase+"/protected", "", other); w.Code != http.StatusForbidden {
+		t.Errorf("non-project role delete = %d, want 403", w.Code)
+	}
+	if w := iamDo(f, t, http.MethodPatch, projBase+"/protected", `{"displayName":"Nope"}`, f.viewer); w.Code != http.StatusForbidden {
+		t.Errorf("viewer patch = %d, want 403", w.Code)
+	}
+
+	w := iamDo(f, t, http.MethodPost, projBase, `{"name":"admin-proj"}`, f.admin)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("built-in admin create: %d %s", w.Code, w.Body.String())
+	}
+	if w := iamDo(f, t, http.MethodPatch, projBase+"/admin-proj", `{"displayName":"Admin Proj"}`, f.admin); w.Code != http.StatusOK {
+		t.Errorf("built-in admin patch: %d %s", w.Code, w.Body.String())
+	}
+	if w := iamDo(f, t, http.MethodDelete, projBase+"/admin-proj", "", f.admin); w.Code != http.StatusNoContent {
+		t.Errorf("built-in admin delete: %d %s", w.Code, w.Body.String())
 	}
 }
 

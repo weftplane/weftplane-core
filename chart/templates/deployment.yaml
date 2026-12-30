@@ -1,3 +1,9 @@
+{{- if and (not .Values.webhook.secret.existingSecret) (not .Values.webhook.secret.generate) }}
+{{- fail "webhook.secret.existingSecret is required (or set webhook.secret.generate=true): webhook secrets must survive restarts and be shared by all replicas" }}
+{{- end }}
+{{- if and .Values.preStopDrain.enabled (not .Values.drain.existingSecret) (not .Values.drain.generate) }}
+{{- fail "drain.existingSecret is required (or set drain.generate=true) when preStopDrain.enabled is true" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,7 +11,9 @@ metadata:
   labels:
     {{- include "weftplane-core.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weftplane-core.selectorLabels" . | nindent 6 }}
@@ -14,6 +22,11 @@ spec:
       labels:
         {{- include "weftplane-core.selectorLabels" . | nindent 8 }}
     spec:
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- if .Values.rbac.create }}
       serviceAccountName: {{ .Values.rbac.serviceAccountName | default (include "weftplane-core.fullname" .) }}
       automountServiceAccountToken: true # C4 gateway + §7.9 watch talk to the apiserver
@@ -30,10 +43,6 @@ spec:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- with .Values.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.containerPort }}
@@ -63,30 +72,39 @@ spec:
                   name: {{ . }}
                   key: {{ $.Values.signing.kidKey }}
             {{- end }}
-            {{- with .Values.config.registryURL }}
-            - name: CORE_REGISTRY_URL
-              value: {{ . | quote }}
+            {{- if .Values.webhook.secret.existingSecret }}
+            - name: CORE_WEBHOOK_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.webhook.secret.existingSecret }}
+                  key: {{ .Values.webhook.secret.key }}
+            {{- else if .Values.webhook.secret.generate }}
+            - name: CORE_WEBHOOK_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-core.fullname" . }}-webhook
+                  key: {{ .Values.webhook.secret.key }}
             {{- end }}
-            {{- with .Values.config.gateURL }}
-            - name: CORE_GATE_URL
-              value: {{ . | quote }}
+            {{- if .Values.drain.existingSecret }}
+            - name: CORE_DRAIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.drain.existingSecret }}
+                  key: {{ .Values.drain.key }}
+            {{- else if .Values.drain.generate }}
+            - name: CORE_DRAIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-core.fullname" . }}-drain
+                  key: {{ .Values.drain.key }}
             {{- end }}
-            {{- with .Values.config.fleetURL }}
-            - name: CORE_FLEET_URL
-              value: {{ . | quote }}
+            {{- with .Values.audit.sinkToken.existingSecret }}
+            - name: CORE_AUDIT_ANCHOR_SINK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: {{ $.Values.audit.sinkToken.key }}
             {{- end }}
-            {{- with .Values.config.idpIssuer }}
-            - name: CORE_IDP_ISSUER
-              value: {{ . | quote }}
-            {{- end }}
-            - name: CORE_IDP_AUDIENCE
-              value: {{ .Values.config.idpAudience | quote }}
-            {{- with .Values.config.policyEnforced }}
-            - name: POLICY_ENFORCED
-              value: {{ . | quote }}
-            {{- end }}
-            - name: WEFT_TRUSTED_PROXY_HOPS
-              value: {{ .Values.config.trustedProxyHops | default 0 | quote }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
@@ -117,12 +135,20 @@ spec:
             - name: CORE_CLIENT_IDENTITY
               value: {{ .Values.tls.clientIdentity | quote }}
             {{- end }}
-          {{- with .Values.extraEnvSecrets }}
           envFrom:
-            {{- range . }}
+            - configMapRef:
+                name: {{ include "weftplane-core.fullname" . }}-config
+            {{- range .Values.extraEnvSecrets }}
             - secretRef:
                 name: {{ . }}
             {{- end }}
+          {{- if .Values.preStopDrain.enabled }}
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - /weftplane-core
+                  - drain
           {{- end }}
           livenessProbe:
             httpGet:

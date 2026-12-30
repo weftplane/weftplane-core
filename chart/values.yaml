@@ -2,7 +2,79 @@
 # of release name (cross-chart service references assume it).
 fullnameOverride: weftplane-core
 
-replicaCount: 1
+replicaCount: 2
+
+# Rolling updates drain the pod before SIGTERM: the preStop exec hook calls
+# `/weftplane-core drain`, which POSTs the shared drain token to
+# /internal/drain. Readiness fails and the first caller blocks for
+# drainDelaySeconds (clamped to 30s) while endpoints propagate; SIGTERM then
+# stops both listeners (Go's HTTP/2 shutdown sends GOAWAY so agents reconnect
+# per §3.3).
+terminationGracePeriodSeconds: 30
+preStopDrain:
+  enabled: true
+
+# Token authenticating POST /internal/drain. Empty requires a generated
+# chart-managed Secret; production may supply existingSecret instead.
+drain:
+  existingSecret: ""
+  key: token
+  generate: true
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+  # Optional custom-metric target: average core_hub_connected_agents per pod.
+  # Empty keeps CPU-only scaling.
+  targetHubConnectedAgents: ""
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+networkPolicy:
+  # §7.3/§9: default-deny in weftplane-system with explicit allowlists.
+  enabled: true
+  ingress:
+    # Public REST + ops port 8081. Default admits only the Istio ingress
+    # gateway namespace; override for ingress-nginx/other controllers or
+    # add CIDRs for direct node/load-balancer traffic.
+    publicAllowFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: istio-system
+    publicCIDRs: []
+    # In-cluster pods admitted to the public port 8081 (same namespace as
+    # Core): Console BFF and Studio call http://weftplane-core:8081 directly.
+    # Keep specific selectors — podSelector: {} would admit every pod.
+    inClusterAllowFrom:
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: console
+      - podSelector:
+          matchLabels:
+            app.kubernetes.io/name: studio
+    # Internal ConnectRPC + agent hub port 9443: in-namespace mostly, plus
+    # whichever peer supplies agent TLS passthrough and node CIDRs.
+    internalSameNamespace: true
+    internalAllowFrom: []
+    agentCIDRs: []
+    extra: []
+  egress:
+    # Port allowlist: 443 HTTPS (IdP/webhooks/anchor sink), 6443 Kubernetes
+    # API post-DNAT (Calico/Canal match after Service DNAT), 5432 Postgres,
+    # 8080 Registry HTTP, 9443 internal spokes (Gate/Fleet/Lens mTLS); extra
+    # entries accept full NetworkPolicyEgressRule YAML.
+    dns: true
+    allowedPorts:
+      - 443
+      - 5432
+      - 6443
+      - 8080
+      - 9443
+    extra: []
 
 image:
   repository: ghcr.io/weftplane/weftplane-core
@@ -77,6 +149,17 @@ config:
   # client cert, and in-cluster plaintext is a startup error.
   fleetURL: "" # CORE_FLEET_URL
 
+  # Namespace holding AgentFleet CRs read/aborted through the workspace
+  # fleet REST routes. Empty defaults to weftplane-system.
+  fleetNamespace: weftplane-system # CORE_FLEET_NAMESPACE
+
+  # Deep-link mint settings. consoleURL, when set, makes
+  # POST /v1/workspaces/{workspace}/dashboard/links return a ready-to-open
+  # /link?slt=… URL under that origin. linkIssuer is the iss claim Console
+  # validates against WFP_LINK_ISSUER; empty uses the documented default.
+  consoleURL: "" # CORE_CONSOLE_URL
+  linkIssuer: "https://core.weftplane.internal" # CORE_LINK_ISSUER
+
   # §6.1 relying party. Empty leaves the ID-token exchange at 503
   # oidc-unconfigured (bootstrap/API-token auth still work).
   idpIssuer: "" # CORE_IDP_ISSUER
@@ -99,6 +182,62 @@ config:
   # pass-through header falls back to the socket peer, so a spoofed header
   # can never rotate the auth bucket key.
   trustedProxyHops: 0 # WEFT_TRUSTED_PROXY_HOPS
+
+  # §7.3 explicit CORS allow-list (Console origin); empty disables CORS.
+  corsAllowOrigins: [] # CORE_CORS_ALLOW_ORIGINS (comma-separated)
+
+  # §5.7 log source mode: direct pod tails (default) or proxy.
+  logSourceMode: direct # CORE_LOG_SOURCE_MODE
+
+  # §5.2.1/§6.4 publish + webhook timing bounds (Go durations; empty = code default).
+  publishTimeout: "" # CORE_PUBLISH_TIMEOUT
+  webhookPollInterval: "" # CORE_WEBHOOK_POLL_INTERVAL
+  drainDelay: "" # CORE_DRAIN_DELAY
+
+  # §5.6 enterprise webhook egress proxy + destination allowlist (optional).
+  webhookEgressProxyURL: "" # CORE_WEBHOOK_EGRESS_PROXY_URL
+  webhookDestinationAllowlist: [] # CORE_WEBHOOK_DESTINATION_ALLOWLIST
+
+  # §6.8 audit verifier/anchor tuning.
+  auditAnchorSinkURL: "" # CORE_AUDIT_ANCHOR_SINK_URL
+  auditVerifyTailInterval: "" # CORE_AUDIT_VERIFY_TAIL_INTERVAL
+  auditVerifyFullInterval: "" # CORE_AUDIT_VERIFY_FULL_INTERVAL
+  workspaceFinalizeInterval: "" # CORE_WORKSPACE_FINALIZE_INTERVAL
+
+  # Fleet hub endpoint advertised to agents (optional).
+  hubEndpoint: "" # CORE_HUB_ENDPOINT
+
+  # Optional feature-flag overrides surfaced in /v1/whoami featureFlags
+  # (key=bool; runtime-derived flags are merged underneath).
+  featureFlags: {}
+
+  # §7.4 per-pod rate-limit overrides (both per-minute and burst required).
+  rateLimit:
+    authPerMinute: ""
+    authBurst: ""
+    defaultPerMinute: ""
+    defaultBurst: ""
+    workspaceWritesPerMinute: ""
+    workspaceWritesBurst: ""
+    webhooksPerMinute: ""
+    webhooksBurst: ""
+
+webhook:
+  # §5.6 secret-encryption key: 32+ bytes hashed to AES-256-GCM.
+  # existingSecret takes precedence. Otherwise generate=true creates/keeps a
+  # stable chart-managed Secret (lookup + randAlphaNum) shared by all replicas.
+  # Disabling both existingSecret and generate fails fast in the chart: an
+  # ephemeral per-process key makes stored secrets unreadable after restart.
+  secret:
+    existingSecret: ""
+    key: secretKey
+    generate: true
+
+audit:
+  # §6.8 append-only sink bearer token (Secret reference only).
+  sinkToken:
+    existingSecret: ""
+    key: token
 
 database:
   # DATABASE_URL from a Secret (ESO-managed; never a plain value).
@@ -132,8 +271,7 @@ signing:
 # keys (§7.2) use this: a Secret whose keys are named CORE_VERIFY_PEM_<kid>.
 extraEnvSecrets: []
 
-# The sandbox system namespace Core writes SandboxRuns and run lease
-# Secrets into (kube.SandboxSystemNamespace — hardcoded weftplane-system);
-# the namespaced sandbox Role must live in the same namespace.
+# Core hardcodes the sandbox system namespace as weftplane-system
+# (kube.SandboxSystemNamespace); this value only documents that fact.
 sandbox:
   systemNamespace: weftplane-system

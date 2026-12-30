@@ -1,18 +1,189 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/weftplane/weftplane-core/internal/httpx"
 	"github.com/weftplane/weftplane-core/internal/rbac"
 	"github.com/weftplane/weftplane-core/internal/store"
 )
+
+// canonicalObjectJSON validates optional JSON object fields before they reach
+// Postgres jsonb, which rejects NUL escapes that encoding/json accepts.
+func canonicalObjectJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, true
+	}
+	if invalidJSONUnicodeEscapes(raw) {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return nil, false
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return nil, false
+	}
+	if jsonValueHasNUL(v) {
+		return nil, false
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+// workspaceQuotaFields mirrors the OpenAPI WorkspaceQuota schema. Values are
+// minimums (maxProjects is 1; the rest allow 0 to deny all writes).
+var workspaceQuotaFields = map[string]int64{
+	"maxProjects":             1,
+	"maxReleases":             0,
+	"maxApiTokens":            0,
+	"maxWebhookSubscriptions": 0,
+	"maxClusters":             0,
+}
+
+// canonicalQuotaJSON validates a workspace quota document: an object with
+// known non-negative integer fields, or null (which clears limits to {}).
+func canonicalQuotaJSON(raw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, true
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return json.RawMessage("{}"), true
+	}
+	norm, ok := canonicalObjectJSON(raw)
+	if !ok {
+		return nil, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(norm))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	for k, v := range obj {
+		min, ok := workspaceQuotaFields[k]
+		if !ok {
+			return nil, false
+		}
+		num, ok := v.(json.Number)
+		if !ok {
+			return nil, false
+		}
+		n, err := num.Int64()
+		if err != nil || n < min {
+			return nil, false
+		}
+	}
+	return norm, true
+}
+
+func jsonValueHasNUL(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.IndexByte(x, 0) >= 0
+	case map[string]any:
+		for k, val := range x {
+			if strings.IndexByte(k, 0) >= 0 || jsonValueHasNUL(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, val := range x {
+			if jsonValueHasNUL(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// invalidJSONUnicodeEscapes mirrors the jsonb parser's stricter Unicode rules:
+// NUL and unpaired surrogates are rejected before the raw value reaches Postgres.
+func invalidJSONUnicodeEscapes(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return true
+		}
+		i++
+		if raw[i] != 'u' {
+			continue
+		}
+		r, ok := parseHex4(raw, i+1)
+		if !ok || r == 0 {
+			return true
+		}
+		i += 4
+		switch {
+		case r >= 0xD800 && r <= 0xDBFF:
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return true
+			}
+			lo, ok := parseHex4(raw, i+3)
+			if !ok || lo < 0xDC00 || lo > 0xDFFF {
+				return true
+			}
+			i += 6
+		case r >= 0xDC00 && r <= 0xDFFF:
+			return true
+		}
+	}
+	return false
+}
+
+func parseHex4(raw []byte, at int) (int, bool) {
+	if at+4 > len(raw) {
+		return 0, false
+	}
+	v := 0
+	for _, c := range raw[at : at+4] {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= int(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= int(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= int(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
 
 // mustJSON renders deterministic audit payloads (store.mustJSON is
 // unexported there).
@@ -35,7 +206,9 @@ func (s *Server) workspaceRoutes(mux routeRegistrar) {
 	mux.HandleFunc("PATCH /v1/workspaces/{workspace}",
 		s.authenticated(s.idempotent(s.handleWorkspacePatch)))
 	mux.HandleFunc("DELETE /v1/workspaces/{workspace}",
-		s.authenticated(s.handleWorkspaceDelete))
+		s.authenticated(s.idempotent(s.handleWorkspaceDelete)))
+	mux.HandleFunc("POST /v1/workspaces/{workspace}/dashboard/links",
+		s.authenticated(s.handleDashboardLinkMint))
 }
 
 var nameRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])$`)
@@ -71,12 +244,39 @@ func renderWorkspace(w store.Workspace) workspaceJSON {
 }
 
 func (s *Server) handleWorkspaceList(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	if l := queryInt(r, "limit"); l > 0 {
-		limit = min(l, 500)
+	cursor, limit := listPageParams(r)
+	sortField, desc, ok := parseListSort(w, r, "id", "name", "displayName", "status", "createdAt", "updatedAt")
+	if !ok {
+		return
 	}
-	ws, err := s.st.ListWorkspaces(r.Context(), limit)
+	if sortField != "" {
+		ws, _, err := listAllPages(r.Context(), s.st.ListWorkspacesPage)
+		if err != nil {
+			writeListError(w, r, err)
+			return
+		}
+		items := make([]workspaceJSON, 0, len(ws))
+		for _, x := range ws {
+			items = append(items, renderWorkspace(x))
+		}
+		page, next, total, err := sortAndPageByField(items, cursor, limit, desc, sortField)
+		if err != nil {
+			if errors.Is(err, store.ErrInvalidCursor) {
+				invalidCursorProblem(w, r)
+				return
+			}
+			internal(w, r)
+			return
+		}
+		writeList(w, r, page, next, total)
+		return
+	}
+	ws, next, total, err := s.st.ListWorkspacesPage(r.Context(), cursor, limit)
 	if err != nil {
+		if errors.Is(err, store.ErrInvalidCursor) {
+			invalidCursorProblem(w, r)
+			return
+		}
 		internal(w, r)
 		return
 	}
@@ -84,7 +284,7 @@ func (s *Server) handleWorkspaceList(w http.ResponseWriter, r *http.Request) {
 	for _, x := range ws {
 		items = append(items, renderWorkspace(x))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items, "nextCursor": nil})
+	writeList(w, r, items, next, total)
 }
 
 func (s *Server) handleWorkspaceCreate(w http.ResponseWriter, r *http.Request) {
@@ -100,11 +300,18 @@ func (s *Server) handleWorkspaceCreate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	quota, quotaOK := canonicalQuotaJSON(req.Quota)
+	if !quotaOK {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid workspace", Status: http.StatusBadRequest,
+		})
+		return
+	}
 	audit := &store.AuditEntry{
 		ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r),
 	}
 	ws, err := s.st.CreateWorkspace(r.Context(), req.Name, req.DisplayName,
-		p.Type, p.ID, httpx.RequestID(r), req.Quota, nil, audit)
+		p.Type, p.ID, httpx.RequestID(r), quota, nil, audit)
 	if err != nil {
 		s.completeAudit(r.Context(), audit, "failure", err)
 		if isUniqueViolation(err) {
@@ -117,6 +324,14 @@ func (s *Server) handleWorkspaceCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.completeAudit(r.Context(), audit, "success", nil)
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventWorkspaceCreated, Subject: ws.ID, WorkspaceID: ws.ID,
+		Data: mustJSON(map[string]any{
+			"workspaceId": ws.ID, "name": ws.Name, "displayName": ws.DisplayName,
+			"status": ws.Status,
+		}),
+	})
+	s.syncWorkspaceToRegistry(r.Context(), ws)
 	writeJSON(w, http.StatusCreated, renderWorkspace(ws))
 }
 
@@ -154,16 +369,32 @@ func (s *Server) handleWorkspacePatch(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	quota, quotaOK := canonicalQuotaJSON(req.Quota)
+	settings, settingsOK := canonicalObjectJSON(req.Settings)
+	if !quotaOK || !settingsOK {
+		httpx.WriteProblem(w, r, httpx.Problem{
+			Type: "validation-failed", Title: "Invalid workspace patch", Status: http.StatusBadRequest,
+		})
+		return
+	}
 	audit := &store.AuditEntry{
 		ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r), WorkspaceID: ws.ID,
 	}
-	updated, err := s.st.UpdateWorkspace(r.Context(), ws.ID, req.DisplayName, req.Status, req.Quota, req.Settings, audit)
+	updated, err := s.st.UpdateWorkspace(r.Context(), ws.ID, req.DisplayName, req.Status, quota, settings, audit)
 	if err != nil {
 		s.completeAudit(r.Context(), audit, "failure", err)
 		internal(w, r)
 		return
 	}
 	s.completeAudit(r.Context(), audit, "success", nil)
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventWorkspaceUpdated, Subject: updated.ID, WorkspaceID: updated.ID,
+		Data: mustJSON(map[string]any{
+			"workspaceId": updated.ID, "name": updated.Name, "displayName": updated.DisplayName,
+			"status": updated.Status,
+		}),
+	})
+	s.syncWorkspaceToRegistry(r.Context(), updated)
 	writeJSON(w, http.StatusOK, renderWorkspace(updated))
 }
 
@@ -182,12 +413,24 @@ func (s *Server) handleWorkspaceDelete(w http.ResponseWriter, r *http.Request) {
 		ActorType: p.Type, ActorID: p.ID, RequestID: httpx.RequestID(r), WorkspaceID: ws.ID,
 	}
 	if err := s.st.SoftDeleteWorkspace(r.Context(), ws.ID, audit); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			httpx.WriteProblem(w, r, httpx.Problem{
+				Type: "not-found", Title: "Workspace not found", Status: http.StatusNotFound,
+			})
+			return
+		}
 		s.completeAudit(r.Context(), audit, "failure", err)
 		internal(w, r)
 		return
 	}
 	s.completeAudit(r.Context(), audit, "success", nil)
-	writeJSON(w, http.StatusOK, renderWorkspace(ws))
+	s.emitEvent(r.Context(), store.Event{
+		Type: store.EventWorkspaceDeleted, Subject: ws.ID, WorkspaceID: ws.ID,
+		Data: mustJSON(map[string]any{
+			"workspaceId": ws.ID, "name": ws.Name, "status": "deleting", "deletedAt": time.Now().UTC(),
+		}),
+	})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // resolveWorkspace fetches {workspace} (name or uuid), mapping

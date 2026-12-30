@@ -649,6 +649,100 @@ func TestC7LogChunkCapSkipsOversize(t *testing.T) {
 	}
 }
 
+type auditForwardFunc func(ctx context.Context, clusterID string, frame []byte, bundleHash string) error
+
+func (f auditForwardFunc) VerifyAuditForward(ctx context.Context, clusterID string, frame []byte, bundleHash string) error {
+	return f(ctx, clusterID, frame, bundleHash)
+}
+
+func waitAuditCount(t *testing.T, st *store.Store, clusterID, action, reason string, want int) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var n int
+		if err := st.Pool.QueryRow(ctx,
+			`select count(*) from events.audit_log
+			  where action = $1 and resource_id = $2 and coalesce(payload->>'reason','') = $3`,
+			action, clusterID, reason).Scan(&n); err != nil {
+			t.Fatalf("audit probe: %v", err)
+		}
+		if n >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s count = %d, want >= %d", action, n, want)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func sendAuditForward(t *testing.T, fx *hubFixture, cluster store.Cluster, frame []byte, bundleHash string) {
+	t.Helper()
+	certPEM, keyPEM := register(t, fx, cluster)
+	stream := connectAgent(t, fx, certPEM, keyPEM, cluster)
+	if err := stream.Send(&v1.StreamFrame{
+		Envelope: mustEnvelope(t, TypeAuditForward, agentSource(cluster.Name)),
+		Payload:  &v1.StreamFrame_AuditForward{AuditForward: &v1.AuditForward{DecisionFrame: frame, BundleHash: bundleHash}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestC7AuditForwardReverify pins §5.8 fail-closed relay: frames are never
+// appended as verified without an injected re-verifier, and a verifier
+// refusal records a denied audit row instead of a success.
+func TestC7AuditForwardReverify(t *testing.T) {
+	ctx := context.Background()
+	frame := []byte(`{"decision":"allow","decisionId":"0192-decision"}`)
+
+	fx := startHub(t)
+	cluster, err := fx.st.RegisterCluster(ctx, uniqueClusterName(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendAuditForward(t, fx, cluster, frame, "sha256:bundle-a")
+	waitAuditCount(t, fx.st, cluster.ID, "controlstream.audit_forward.refused", "verifier_unavailable", 1)
+
+	fx2 := startHub(t)
+	fx2.hub.SetAuditForwardVerifier(auditForwardFunc(func(context.Context, string, []byte, string) error { return nil }))
+	cluster2, err := fx2.st.RegisterCluster(ctx, uniqueClusterName(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendAuditForward(t, fx2, cluster2, frame, "sha256:bundle-b")
+	waitAuditCount(t, fx2.st, cluster2.ID, "agent.audit_forward", "", 1)
+	var verified string
+	if err := fx2.st.Pool.QueryRow(ctx,
+		`select payload->>'verified' from events.audit_log
+		  where action = 'agent.audit_forward' and resource_id = $1 limit 1`, cluster2.ID).Scan(&verified); err != nil {
+		t.Fatal(err)
+	}
+	if verified != "true" {
+		t.Fatalf("verified = %q, want true", verified)
+	}
+
+	fx3 := startHub(t)
+	fx3.hub.SetAuditForwardVerifier(auditForwardFunc(func(context.Context, string, []byte, string) error {
+		return errors.New("bundle revoked")
+	}))
+	cluster3, err := fx3.st.RegisterCluster(ctx, uniqueClusterName(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendAuditForward(t, fx3, cluster3, frame, "sha256:bundle-c")
+	waitAuditCount(t, fx3.st, cluster3.ID, "controlstream.audit_forward.refused", "verification_failed", 1)
+	var appended int
+	if err := fx3.st.Pool.QueryRow(ctx,
+		`select count(*) from events.audit_log where action = 'agent.audit_forward' and resource_id = $1`,
+		cluster3.ID).Scan(&appended); err != nil {
+		t.Fatal(err)
+	}
+	if appended != 0 {
+		t.Fatalf("refused audit-forward appended %d success rows", appended)
+	}
+}
+
 // TestC7RegisterDropsPrivateKey pins the condition on hub-side key
 // generation: generate → marshal → send → DROP. No log line and no store
 // column carries the key material.

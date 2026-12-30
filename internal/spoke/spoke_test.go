@@ -2,6 +2,7 @@ package spoke
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -24,6 +25,7 @@ func assertHeaders(t *testing.T, r *http.Request) {
 		HeaderWorkspaceID: "0192-ws",
 		HeaderRole:        "deployer",
 		HeaderRequestID:   "req-1",
+		HeaderService:     "core",
 	} {
 		if r.Header.Get(k) != want {
 			t.Errorf("%s = %q, want %q", k, r.Header.Get(k), want)
@@ -151,6 +153,96 @@ func TestGateUnavailable(t *testing.T) {
 	}
 	if _, err := g.Eval(context.Background(), testCtx, EvalRequest{EvalPoint: EvalDeployPrecheck}); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("5xx must read ErrUnavailable, got %v", err)
+	}
+}
+
+func TestRegistryUpsertWorkspace(t *testing.T) {
+	var methods, paths []string
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut {
+			t.Errorf("method = %s, want PUT", r.Method)
+		}
+		if r.Header.Get(HeaderActorType) != "service" || r.Header.Get(HeaderActorID) != "sa/core" ||
+			r.Header.Get(HeaderWorkspaceID) != "ws-1" || r.Header.Get(HeaderRole) != "admin" ||
+			r.Header.Get(HeaderRequestID) != "workspace-sync-ws-1" ||
+			r.Header.Get(HeaderService) != "core" ||
+			r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("headers = %v", r.Header)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		methods = append(methods, r.Method)
+		paths = append(paths, r.URL.Path)
+		bodies = append(bodies, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"workspaceId":"ws-1"}`))
+	}))
+	defer srv.Close()
+
+	reg, err := NewRegistry(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cx := Context{
+		ActorType: "service", ActorID: "sa/core", WorkspaceID: "ws-1", Role: "admin",
+		RequestID: "workspace-sync-ws-1",
+	}
+	if err := reg.UpsertWorkspace(context.Background(), cx, "ws-1", "team-a", "Team A"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWorkspace(context.Background(), cx, "ws-1", "team-b", ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 2 || paths[0] != "/v1/admin/workspaces/ws-1" || paths[1] != "/v1/admin/workspaces/ws-1" {
+		t.Fatalf("paths = %v", paths)
+	}
+	if len(methods) != 2 || methods[0] != http.MethodPut || methods[1] != http.MethodPut {
+		t.Errorf("methods = %v", methods)
+	}
+	if bodies[0]["name"] != "team-a" || bodies[0]["displayName"] != "Team A" {
+		t.Errorf("body[0] = %v", bodies[0])
+	}
+	if bodies[1]["name"] != "team-b" || bodies[1]["displayName"] != "team-b" {
+		t.Errorf("displayName fallback body[1] = %v", bodies[1])
+	}
+}
+
+func TestRegistryUpsertWorkspaceErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/boom"):
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"type":"forbidden"}`))
+		}
+	}))
+	defer srv.Close()
+
+	reg, err := NewRegistry(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.UpsertWorkspace(context.Background(), testCtx, "boom", "n", "d"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("500 = %v, want ErrUnavailable", err)
+	}
+	err = reg.UpsertWorkspace(context.Background(), testCtx, "denied", "n", "d")
+	if err == nil || !strings.Contains(err.Error(), "Forbidden") || !strings.Contains(err.Error(), "forbidden") {
+		t.Errorf("403 = %v", err)
+	}
+
+	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	base := dead.URL
+	dead.Close()
+	deadReg, err := NewRegistry(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := deadReg.UpsertWorkspace(context.Background(), testCtx, "ws-1", "n", "d"); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("transport failure = %v, want ErrUnavailable", err)
 	}
 }
 

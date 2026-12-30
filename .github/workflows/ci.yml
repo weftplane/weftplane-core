@@ -127,3 +127,212 @@ jobs:
           go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.0 --bin-dir "$HOME/.envtest" -p path > "$HOME/.envtest/assets-path"
       - name: Integration tests
         run: KUBEBUILDER_ASSETS="$(cat "$HOME/.envtest/assets-path")" go test -v -tags envtest ./internal/core/... ./cmd/core/... -count=1
+
+  chart:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      - name: Helm lint and render assertions
+        run: make test-chart
+
+  contract:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: core
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/core?sslmode=disable
+      PORT: "18081"
+      CORE_INTERNAL_PORT: "19443"
+      OPENAPI_BASE_REF: origin/main
+      REQUIRE_CONTRACT_TOOLS: "1"
+      CORE_RATE_LIMIT_AUTH_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_AUTH_BURST: "60000"
+      CORE_RATE_LIMIT_DEFAULT_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_DEFAULT_BURST: "60000"
+      CORE_RATE_LIMIT_WORKSPACE_WRITES_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_WORKSPACE_WRITES_BURST: "60000"
+      CORE_RATE_LIMIT_WEBHOOKS_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_WEBHOOKS_BURST: "60000"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Fetch main for openapi-diff
+        run: git fetch --no-tags origin main:refs/remotes/origin/main
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Configure private module access
+        env:
+          WEFTPLANE_MODULES_TOKEN: ${{ secrets.WEFTPLANE_MODULES_TOKEN }}
+        run: |
+          if [ -z "${WEFTPLANE_MODULES_TOKEN}" ]; then
+            echo "::notice title=private-modules::WEFTPLANE_MODULES_TOKEN unset: github.com/weftplane/* fetches would fail if this build needed one"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${WEFTPLANE_MODULES_TOKEN}@github.com/weftplane/".insteadOf "https://github.com/weftplane/"
+      - name: Install contract tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$(go env GOPATH)/bin"
+          GOBIN="$(go env GOPATH)/bin" go install github.com/oasdiff/oasdiff@v1.46.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/schemathesis-venv"
+          "$RUNNER_TEMP/schemathesis-venv/bin/pip" install --quiet 'schemathesis==4.36.5'
+          echo "$RUNNER_TEMP/schemathesis-venv/bin" >> "$GITHUB_PATH"
+      - name: Run contract suite
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/weftplane-core" ./cmd/core
+          export WEFT_BOOTSTRAP_TOKEN="wfp_boot_$(openssl rand -hex 24)"
+          "$RUNNER_TEMP/weftplane-core" >"$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          trap 'kill "$core_pid" 2>/dev/null || true; wait "$core_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then cat "$RUNNER_TEMP/core.log"; exit 1; fi
+          session="$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/auth/bootstrap/session" \
+            -H 'Content-Type: application/json' \
+            --data "{\"token\":\"${WEFT_BOOTSTRAP_TOKEN}\",\"client\":\"cli\"}")"
+          export CORE_TOKEN="$(printf '%s' "$session" | python3 -c 'import json,sys; print(json.load(sys.stdin)["accessToken"])')"
+          export CORE_BASE_URL="http://127.0.0.1:${PORT}"
+          make test-contract
+
+  k6:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: core
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/core?sslmode=disable
+      PORT: "18081"
+      CORE_INTERNAL_PORT: "19443"
+      CORE_RATE_LIMIT_DEFAULT_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_DEFAULT_BURST: "60000"
+      CORE_RATE_LIMIT_WORKSPACE_WRITES_PER_MINUTE: "60000"
+      CORE_RATE_LIMIT_WORKSPACE_WRITES_BURST: "60000"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Configure private module access
+        env:
+          WEFTPLANE_MODULES_TOKEN: ${{ secrets.WEFTPLANE_MODULES_TOKEN }}
+        run: |
+          if [ -z "${WEFTPLANE_MODULES_TOKEN}" ]; then
+            echo "::notice title=private-modules::WEFTPLANE_MODULES_TOKEN unset: github.com/weftplane/* fetches would fail if this build needed one"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${WEFTPLANE_MODULES_TOKEN}@github.com/weftplane/".insteadOf "https://github.com/weftplane/"
+      - name: Run k6 smoke and load profiles
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/weftplane-core" ./cmd/core
+          export WEFT_BOOTSTRAP_TOKEN="wfp_boot_$(openssl rand -hex 24)"
+          "$RUNNER_TEMP/weftplane-core" >"$RUNNER_TEMP/core.log" 2>&1 &
+          core_pid=$!
+          trap 'kill "$core_pid" 2>/dev/null || true; wait "$core_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for _ in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then cat "$RUNNER_TEMP/core.log"; exit 1; fi
+          docker run --rm --network host \
+            -v "$PWD/test/k6:/scripts:ro" \
+            -e BASE_URL="http://127.0.0.1:${PORT}" \
+            grafana/k6:2.4.0 run /scripts/smoke.js
+          session="$(curl -fsS -X POST "http://127.0.0.1:${PORT}/v1/auth/bootstrap/session" \
+            -H 'Content-Type: application/json' \
+            --data "{\"token\":\"${WEFT_BOOTSTRAP_TOKEN}\",\"client\":\"cli\"}")"
+          export CORE_TOKEN="$(printf '%s' "$session" | python3 -c 'import json,sys; print(json.load(sys.stdin)["accessToken"])')"
+          for profile in read-heavy write-bursts; do
+            docker run --rm --network host \
+              -v "$PWD/test/k6:/scripts:ro" \
+              -e BASE_URL="http://127.0.0.1:${PORT}" \
+              -e CORE_TOKEN \
+              grafana/k6:2.4.0 run "/scripts/${profile}.js"
+          done
+          # Full stream soak requires a live release; without STREAM_NAMESPACE/
+          # STREAM_RELEASE it compiles and self-skips with a warning.
+          docker run --rm --network host \
+            -v "$PWD/test/k6:/scripts:ro" \
+            -e BASE_URL="http://127.0.0.1:${PORT}" \
+            -e CORE_TOKEN \
+            -e STREAM_WORKSPACE="${STREAM_WORKSPACE:-}" \
+            -e STREAM_NAMESPACE="${STREAM_NAMESPACE:-}" \
+            -e STREAM_RELEASE="${STREAM_RELEASE:-}" \
+            grafana/k6:2.4.0 run /scripts/stream-soak.js
+
+  security:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Configure private module access
+        env:
+          WEFTPLANE_MODULES_TOKEN: ${{ secrets.WEFTPLANE_MODULES_TOKEN }}
+        run: |
+          if [ -z "${WEFTPLANE_MODULES_TOKEN}" ]; then
+            echo "::notice title=private-modules::WEFTPLANE_MODULES_TOKEN unset: github.com/weftplane/* fetches would fail if this build needed one"
+            exit 0
+          fi
+          git config --global url."https://x-access-token:${WEFTPLANE_MODULES_TOKEN}@github.com/weftplane/".insteadOf "https://github.com/weftplane/"
+      - name: Install security scanners
+        run: |
+          set -euo pipefail
+          mkdir -p "$(go env GOPATH)/bin"
+          GOBIN="$(go env GOPATH)/bin" go install github.com/securego/gosec/v2/cmd/gosec@v2.31.0
+          GOBIN="$(go env GOPATH)/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install --quiet semgrep
+          echo "$RUNNER_TEMP/semgrep-venv/bin" >> "$GITHUB_PATH"
+      - name: Run security scans
+        run: make test-security

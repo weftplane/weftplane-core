@@ -19,6 +19,7 @@ type Project struct {
 	ID          string
 	WorkspaceID string
 	Name        string
+	DisplayName string
 	Namespace   string
 	Status      string
 	CreatedAt   time.Time
@@ -42,10 +43,10 @@ func ProjectNamespace(wsName, projName string) string {
 func (s *Store) GetProjectByNamespace(ctx context.Context, workspaceID, namespace string) (Project, error) {
 	var p Project
 	err := s.Pool.QueryRow(ctx, `
-		select id::text, workspace_id::text, name, namespace, status, created_at
+		select id::text, workspace_id::text, name, display_name, namespace, status, created_at
 		  from iam.projects
 		 where workspace_id = $1::uuid and namespace = $2 and deleted_at is null`,
-		workspaceID, namespace).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.Namespace, &p.Status, &p.CreatedAt)
+		workspaceID, namespace).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.DisplayName, &p.Namespace, &p.Status, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Project{}, ErrNotFound
 	}
@@ -56,10 +57,10 @@ func (s *Store) GetProjectByNamespace(ctx context.Context, workspaceID, namespac
 func (s *Store) GetProjectByName(ctx context.Context, workspaceID, name string) (Project, error) {
 	var p Project
 	err := s.Pool.QueryRow(ctx, `
-		select id::text, workspace_id::text, name, namespace, status, created_at
+		select id::text, workspace_id::text, name, display_name, namespace, status, created_at
 		  from iam.projects
 		 where workspace_id = $1::uuid and name = $2 and deleted_at is null`,
-		workspaceID, name).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.Namespace, &p.Status, &p.CreatedAt)
+		workspaceID, name).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.DisplayName, &p.Namespace, &p.Status, &p.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Project{}, ErrNotFound
 	}
@@ -93,6 +94,15 @@ func (s *Store) ListProjectNamespaces(ctx context.Context, workspaceID string) (
 // returns. A duplicate (live or soft-deleted — the namespace mint is
 // deterministic) surfaces as the driver's unique-violation error.
 func (s *Store) CreateProject(ctx context.Context, workspaceID, wsName, name string, audit *AuditEntry) (Project, error) {
+	return s.CreateProjectWithDisplayName(ctx, workspaceID, wsName, name, name, audit)
+}
+
+// CreateProjectWithDisplayName is CreateProject with an explicit
+// display_name (defaults to the name when empty).
+func (s *Store) CreateProjectWithDisplayName(ctx context.Context, workspaceID, wsName, name, displayName string, audit *AuditEntry) (Project, error) {
+	if displayName == "" {
+		displayName = name
+	}
 	var p Project
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -103,11 +113,11 @@ func (s *Store) CreateProject(ctx context.Context, workspaceID, wsName, name str
 	p.ID = UUIDv7()
 	p.Namespace = ProjectNamespace(wsName, name)
 	err = tx.QueryRow(ctx, `
-		insert into iam.projects (id, workspace_id, name, namespace)
-		values ($1::uuid, $2::uuid, $3, $4)
-		returning workspace_id::text, name, namespace, status, created_at`,
-		p.ID, workspaceID, name, p.Namespace,
-	).Scan(&p.WorkspaceID, &p.Name, &p.Namespace, &p.Status, &p.CreatedAt)
+		insert into iam.projects (id, workspace_id, name, display_name, namespace)
+		values ($1::uuid, $2::uuid, $3::text, $4::text, $5)
+		returning workspace_id::text, name, display_name, namespace, status, created_at`,
+		p.ID, workspaceID, name, displayName, p.Namespace,
+	).Scan(&p.WorkspaceID, &p.Name, &p.DisplayName, &p.Namespace, &p.Status, &p.CreatedAt)
 	if err != nil {
 		return p, err
 	}
@@ -116,7 +126,7 @@ func (s *Store) CreateProject(ctx context.Context, workspaceID, wsName, name str
 	audit.Action = "project.create"
 	audit.ResourceType = "project"
 	audit.ResourceID = p.ID
-	audit.Payload = mustJSON(map[string]any{"name": name, "namespace": p.Namespace})
+	audit.Payload = mustJSON(map[string]any{"name": name, "displayName": p.DisplayName, "namespace": p.Namespace})
 	if err := AppendTx(ctx, tx, audit); err != nil {
 		return p, err
 	}
@@ -146,7 +156,7 @@ func (s *Store) ListProjects(ctx context.Context, workspaceID, cursor string, li
 	}
 
 	rows, err := s.Pool.Query(ctx, `
-		select id::text, workspace_id::text, name, namespace, status, created_at
+		select id::text, workspace_id::text, name, display_name, namespace, status, created_at
 		  from iam.projects
 		 where workspace_id = $1::uuid and deleted_at is null
 		   and (not $2 or (created_at, id) < ($3::timestamptz, $4::uuid))
@@ -161,7 +171,7 @@ func (s *Store) ListProjects(ctx context.Context, workspaceID, cursor string, li
 	items := []Project{}
 	for rows.Next() {
 		var p Project
-		if err := rows.Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.Namespace, &p.Status, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.DisplayName, &p.Namespace, &p.Status, &p.CreatedAt); err != nil {
 			return nil, "", 0, err
 		}
 		items = append(items, p)
@@ -196,9 +206,9 @@ func (s *Store) ListProjects(ctx context.Context, workspaceID, cursor string, li
 	return items, next, total, nil
 }
 
-// PatchProjectStatus patches the project's status (the §5.2 ruling-(a)
-// zero-migration body). Write-audited.
-func (s *Store) PatchProjectStatus(ctx context.Context, workspaceID, name, status string, audit *AuditEntry) (Project, error) {
+// PatchProject patches displayName and/or status; only present fields
+// change. Write-audited.
+func (s *Store) PatchProject(ctx context.Context, workspaceID, name string, displayName, status *string, audit *AuditEntry) (Project, error) {
 	var p Project
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -207,9 +217,11 @@ func (s *Store) PatchProjectStatus(ctx context.Context, workspaceID, name, statu
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	tag, err := tx.Exec(ctx, `
-		update iam.projects set status = $3
+		update iam.projects set
+		  display_name = coalesce($3, display_name),
+		  status = coalesce($4, status)
 		 where workspace_id = $1::uuid and name = $2 and deleted_at is null`,
-		workspaceID, name, status)
+		workspaceID, name, displayName, status)
 	if err != nil {
 		return p, err
 	}
@@ -217,23 +229,39 @@ func (s *Store) PatchProjectStatus(ctx context.Context, workspaceID, name, statu
 		return Project{}, ErrNotFound
 	}
 	if err := tx.QueryRow(ctx, `
-		select id::text, workspace_id::text, name, namespace, status, created_at
+		select id::text, workspace_id::text, name, display_name, namespace, status, created_at
 		  from iam.projects
 		 where workspace_id = $1::uuid and name = $2 and deleted_at is null`,
 		workspaceID, name,
-	).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.Namespace, &p.Status, &p.CreatedAt); err != nil {
+	).Scan(&p.ID, &p.WorkspaceID, &p.Name, &p.DisplayName, &p.Namespace, &p.Status, &p.CreatedAt); err != nil {
 		return p, err
 	}
 
+	fields := []string{}
+	payload := map[string]any{}
+	if displayName != nil {
+		fields = append(fields, "displayName")
+		payload["displayName"] = *displayName
+	}
+	if status != nil {
+		fields = append(fields, "status")
+		payload["status"] = *status
+	}
+	payload["fields"] = fields
 	audit.WorkspaceID = p.WorkspaceID
 	audit.Action = "project.update"
 	audit.ResourceType = "project"
 	audit.ResourceID = p.ID
-	audit.Payload = mustJSON(map[string]any{"fields": []string{"status"}, "status": status})
+	audit.Payload = mustJSON(payload)
 	if err := AppendTx(ctx, tx, audit); err != nil {
 		return p, err
 	}
 	return p, tx.Commit(ctx)
+}
+
+// PatchProjectStatus is the status-only wrapper over PatchProject.
+func (s *Store) PatchProjectStatus(ctx context.Context, workspaceID, name, status string, audit *AuditEntry) (Project, error) {
+	return s.PatchProject(ctx, workspaceID, name, nil, &status, audit)
 }
 
 // SoftDeleteProject marks the project deleted; the row (and its unique

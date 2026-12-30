@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bufio"
 	"net"
 	"net/http"
 	"strconv"
@@ -191,3 +192,12 @@ func (w *refundWriter) Flush() {
 		f.Flush()
 	}
 }
+
+func (w *refundWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
+func (w *refundWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }

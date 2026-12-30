@@ -56,8 +56,7 @@ message Identity {
   string effective_role = 3;
   // Echo of ResolveIdentityRequest.principal. The client verifies it
   // matches the request (audit-row integrity, 3b LOW-3): a mismatched
-  // echo refuses the answer. Core serves it at the hub milestone; until
-  // then the check is absent, not wrong.
+  // echo refuses the answer. Core always echoes the presented principal.
   string requested_principal = 4;
 }
 
