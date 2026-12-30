@@ -34,7 +34,8 @@ const reads = [
   `/v1/workspaces/${WORKSPACE}/projects/${PROJECT}`,
   `/v1/workspaces/${WORKSPACE}/audit?limit=25`,
   `/v1/workspaces/${WORKSPACE}/events?limit=25`,
-  `/v1/workspaces/${WORKSPACE}/releases?limit=25`,
+  // Release listing is cluster-backed (503 without a cluster); covered by
+  // the handler integration tests, not this cluster-less profile.
   '/v1/audit?limit=25',
 ];
 

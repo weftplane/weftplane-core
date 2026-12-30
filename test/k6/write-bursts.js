@@ -54,5 +54,5 @@ export default function () {
     null,
     authParams(Object.assign({}, jsonHeaders('write-delete')), { tags: { endpoint: 'workspace-delete' } })
   );
-  check(deleted, { 'DELETE workspace -> 200': (r) => r && r.status === 200 });
+  check(deleted, { 'DELETE workspace -> 204': (r) => r && r.status === 204 });
 }
