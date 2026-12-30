@@ -350,7 +350,7 @@ func internalTLSConfig(log *slog.Logger, agentCA *controlstream.AgentCA) (*tls.C
 	}
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	if caFile != "" {
-		caPEM, err := os.ReadFile(caFile) // #nosec G304, G703 -- caFile is operator-configured CORE_TLS_CA
+		caPEM, err := os.ReadFile(caFile) // #nosec G304, G703 -- caFile is operator-configured CORE_CLIENT_CA
 		if err != nil {
 			return nil, err
 		}

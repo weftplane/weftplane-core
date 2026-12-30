@@ -2,6 +2,9 @@ import http from 'k6/http';
 import { check } from 'k6';
 import { BASE_URL, loadThresholds } from './common.js';
 
+// /v1/whoami and /v1/workspaces are probed unauthenticated and must answer 401.
+http.setResponseCallback(http.expectedStatuses(200, 401));
+
 export const options = {
   vus: 1,
   iterations: 5,
