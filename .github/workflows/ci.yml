@@ -162,6 +162,7 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/core?sslmode=disable
       PORT: "18081"
       CORE_INTERNAL_PORT: "19443"
+      CORE_WEBHOOK_SECRET_KEY: "ci-only-webhook-key-not-a-credential"
       OPENAPI_BASE_REF: origin/main
       REQUIRE_CONTRACT_TOOLS: "1"
       CORE_RATE_LIMIT_AUTH_PER_MINUTE: "60000"
@@ -244,6 +245,7 @@ jobs:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/core?sslmode=disable
       PORT: "18081"
       CORE_INTERNAL_PORT: "19443"
+      CORE_WEBHOOK_SECRET_KEY: "ci-only-webhook-key-not-a-credential"
       CORE_RATE_LIMIT_DEFAULT_PER_MINUTE: "60000"
       CORE_RATE_LIMIT_DEFAULT_BURST: "60000"
       CORE_RATE_LIMIT_WORKSPACE_WRITES_PER_MINUTE: "60000"

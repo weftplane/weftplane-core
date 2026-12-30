@@ -315,7 +315,7 @@ func New(st *store.Store, signer *auth.Signer, cfg Config) (*Server, error) {
 	}, nil
 }
 
-const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token" // #nosec G101 -- fixed path to the mounted token, not a credential
 
 // ServiceAccountPrincipal parses the mounted service-account token's sub
 // claim — the k8s username ("system:serviceaccount:<ns>:<name>") the
@@ -590,7 +590,7 @@ func handleOK(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write([]byte("ok"))
 }
 
-const drainTokenHeader = "X-Weftplane-Drain-Token"
+const drainTokenHeader = "X-Weftplane-Drain-Token" // #nosec G101 -- HTTP header name, not a credential
 
 // normalizeDrainDelay bounds drain waits to 1-30s, defaulting unset values to 5s.
 func normalizeDrainDelay(d time.Duration) time.Duration {

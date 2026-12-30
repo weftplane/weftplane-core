@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/sha1"
+	"crypto/sha1" // #nosec G505 -- RFC 6455 WebSocket handshake requires SHA-1
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -491,7 +491,8 @@ func (s *Server) serveWSLogs(w http.ResponseWriter, r *http.Request, ws store.Wo
 		return
 	}
 	defer conn.Close()
-	sum := sha1.Sum([]byte(key + wsGUID))
+	// nosemgrep: go.lang.security.audit.crypto.use_of_weak_crypto.use-of-sha1 -- RFC 6455 WebSocket Sec-WebSocket-Accept handshake
+	sum := sha1.Sum([]byte(key + wsGUID)) // #nosec G401 -- RFC 6455 WebSocket Sec-WebSocket-Accept handshake
 	accept := base64.StdEncoding.EncodeToString(sum[:])
 	var handshake strings.Builder
 	handshake.WriteString("HTTP/1.1 101 Switching Protocols\r\n")
@@ -518,13 +519,13 @@ func (s *Server) serveWSLogs(w http.ResponseWriter, r *http.Request, ws store.Wo
 		n := len(payload)
 		switch {
 		case n < 126:
-			hdr = append(hdr, byte(n))
+			hdr = append(hdr, byte(n)) // #nosec G115 -- n is in [0, 126) in this branch
 		case n <= 65535:
-			hdr = append(hdr, 126, byte(n>>8), byte(n))
+			hdr = append(hdr, 126, byte(n>>8), byte(n)) // #nosec G115 -- n is in [126, 65535] in this branch
 		default:
 			hdr = append(hdr, 127)
 			var b [8]byte
-			binary.BigEndian.PutUint64(b[:], uint64(n))
+			binary.BigEndian.PutUint64(b[:], uint64(n)) // #nosec G115 -- payload length is a non-negative int
 			hdr = append(hdr, b[:]...)
 		}
 		if _, err := conn.Write(hdr); err != nil {

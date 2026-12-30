@@ -8,10 +8,10 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/big"
 	"net/http"
 	"strings"
@@ -235,10 +235,11 @@ func (v *OIDCVerifier) refreshLocked(ctx context.Context) error {
 			for _, b := range e {
 				exp = exp<<8 | uint64(b)
 			}
-			eb := make([]byte, 8)
-			binary.BigEndian.PutUint64(eb, exp)
+			if exp < 3 || exp > math.MaxInt32 {
+				continue
+			}
 			keys[k.KID] = verifiedKey{alg: "RS256", rsa: &rsa.PublicKey{
-				N: new(big.Int).SetBytes(n), E: int(binary.BigEndian.Uint64(eb)),
+				N: new(big.Int).SetBytes(n), E: int(exp),
 			}}
 		case "EC":
 			if k.Crv != "P-256" {

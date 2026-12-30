@@ -50,7 +50,7 @@ const (
 	// agentBootstrapTokenPrefix marks the §7.1 agent-bootstrap token
 	// family (distinct from the admin wfp_boot_); agentBootstrapTokenTTL
 	// is that table's maximum one-time validity.
-	agentBootstrapTokenPrefix = "wfp_abt_"
+	agentBootstrapTokenPrefix = "wfp_abt_" // #nosec G101 -- token prefix identifier, not a credential
 	agentBootstrapTokenTTL    = 30 * 24 * time.Hour
 )
 

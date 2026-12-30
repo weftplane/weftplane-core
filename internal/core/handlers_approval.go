@@ -88,7 +88,7 @@ func (s *Server) handleApprovalList(w http.ResponseWriter, r *http.Request) {
 		if n > 100 { // §5.6 max: also kills the int32-overflow forward
 			n = 100
 		}
-		in.PageSize = int32(n)
+		in.PageSize = int32(n) // #nosec G109, G115 -- n is clamped to [1, 100] above
 	}
 	if sk, sn, snn := q.Get("subject_kind"), q.Get("subject_ns"), q.Get("subject_name"); sk != "" || sn != "" || snn != "" {
 		in.Subject = &gatev1.Subject{Kind: sk, Ns: sn, Name: snn}

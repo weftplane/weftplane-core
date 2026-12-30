@@ -37,9 +37,9 @@ func UUIDv7() string {
 	uuid7Seq++
 	ms = uuid7Ms // stamp the last-emitted ms, rolled or real
 	uuid7Mu.Unlock()
-	binary.BigEndian.PutUint64(b[0:8], uint64(ms)<<16)
-	b[6] = 0x70 | byte(seq>>8)&0x0f // version 7 + rand_a high bits
-	b[7] = byte(seq)                // rand_a: same-ms ids sort by counter
+	binary.BigEndian.PutUint64(b[0:8], uint64(ms)<<16) // #nosec G115 -- uuid7Ms starts at 0 and only advances, so ms is non-negative
+	b[6] = 0x70 | byte(seq>>8)&0x0f                    // #nosec G115 -- seq is capped at 0x0FFF; version 7 + rand_a high bits
+	b[7] = byte(seq)                                   // #nosec G115 -- seq is capped at 0x0FFF; rand_a same-ms counter
 	if _, err := rand.Read(b[8:]); err != nil {
 		panic("store: crypto/rand unavailable: " + err.Error())
 	}

@@ -213,11 +213,14 @@ func (s *Server) QuotaSnapshot(ctx context.Context, req *connect.Request[hubv1.Q
 		return nil, err
 	}
 
+	if used > math.MaxInt32 {
+		used = math.MaxInt32
+	}
 	return connect.NewResponse(&hubv1.QuotaSnapshotResponse{Quota: &hubv1.QuotaSnapshot{
 		Workspace: ident.Workspace,
 		Kind:      kind,
-		Max:       int32(max),
-		Used:      int32(used),
+		Max:       int32(max),                  // #nosec G115 -- quotaMax clamps max to [0, MaxInt32]
+		Used:      int32(used),                 // #nosec G115 -- clamped to [0, MaxInt32] above
 		ServedAt:  timestamppb.New(time.Now()), // assembly instant, post data-fill
 	}}), nil
 }

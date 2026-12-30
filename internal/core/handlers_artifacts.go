@@ -168,7 +168,7 @@ func writeSpokeResponse(w http.ResponseWriter, status int, hdr http.Header, body
 	}
 	w.Header().Set("Content-Type", ct)
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	_, _ = w.Write(body) // #nosec G705 -- proxied upstream response body, not attacker-controlled markup
 }
 
 // proxyArtifactRead authorizes artifact.read in the resolved workspace and

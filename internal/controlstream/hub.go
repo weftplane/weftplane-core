@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -216,7 +217,7 @@ func (h *Hub) Register(ctx context.Context, req *connect.Request[v1.RegisterRequ
 		ClientKeyPem:      string(keyPEM),
 		CaBundle:          string(caBundle),
 		HubConfig:         cfg,
-		RevisionWatermark: uint64(watermark),
+		RevisionWatermark: uint64(watermark), // #nosec G115 -- watermark is a non-negative revision counter
 		Nonce:             req.Msg.Nonce,
 	}), nil
 }
@@ -314,11 +315,19 @@ func (h *Hub) Connect(ctx context.Context, stream *connect.BidiStream[v1.StreamF
 	// A StatusReport later in the stream is a status read, not a watermark
 	// command; only the connect frame syncs.
 	if ack := first.GetAck(); ack != nil && ack.Outcome == "applied" {
-		if err := h.st.AckThrough(ctx, cluster.ID, int64(ack.Revision)); err != nil {
+		rev, err := wireRevision(ack.Revision)
+		if err != nil {
+			return err
+		}
+		if err := h.st.AckThrough(ctx, cluster.ID, rev); err != nil {
 			return h.internalErr("connect.ack_through", err)
 		}
 	} else if st := first.GetStatus(); st != nil && st.GetAppliedFleetRevision() > 0 {
-		if err := h.st.AckThrough(ctx, cluster.ID, int64(st.GetAppliedFleetRevision())); err != nil {
+		rev, err := wireRevision(st.GetAppliedFleetRevision())
+		if err != nil {
+			return err
+		}
+		if err := h.st.AckThrough(ctx, cluster.ID, rev); err != nil {
 			return h.internalErr("connect.ack_through", err)
 		}
 	}
@@ -475,7 +484,7 @@ func (h *Hub) push(ctx context.Context, cluster store.Cluster, push *pushState, 
 		}
 		frame := &v1.StreamFrame{Envelope: env,
 			Payload: &v1.StreamFrame_DesiredState{DesiredState: &v1.DesiredState{
-				Revision:     uint64(row.Revision),
+				Revision:     uint64(row.Revision), // #nosec G115 -- row.Revision is a non-negative DB revision counter
 				Cluster:      cluster.Name,
 				DigestSet:    digestSet,
 				SignatureRef: signatureRef,
@@ -511,7 +520,11 @@ func (h *Hub) handleAgentFrame(ctx context.Context, cluster store.Cluster, push 
 		if p.Ack.GetRevision() == 0 {
 			return nil
 		}
-		if err := h.st.AckDesiredState(ctx, cluster.ID, int64(p.Ack.Revision), p.Ack.Outcome); err != nil {
+		rev, err := wireRevision(p.Ack.Revision)
+		if err != nil {
+			return err
+		}
+		if err := h.st.AckDesiredState(ctx, cluster.ID, rev, p.Ack.Outcome); err != nil {
 			return h.internalErr("connect.ack_desired_state", err)
 		}
 		if push.inFlight > 0 {
@@ -736,10 +749,17 @@ func bearerToken(h http.Header) string {
 	return ""
 }
 
+func wireRevision(rev uint64) (int64, error) {
+	if rev > math.MaxInt64 {
+		return 0, connect.NewError(connect.CodeInvalidArgument, errors.New("revision out of range"))
+	}
+	return int64(rev), nil // #nosec G115 -- rev is bounded by math.MaxInt64 above
+}
+
 func httpxProblem(w http.ResponseWriter, status int, detail string) {
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	fmt.Fprintf(w, `{"type":"agent-identity-required","title":%q,"status":%d}`, detail, status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"type": "agent-identity-required", "title": detail, "status": status})
 }
 
 // peerCertFingerprint hashes the leaf cert DER the way

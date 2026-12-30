@@ -350,7 +350,7 @@ func internalTLSConfig(log *slog.Logger, agentCA *controlstream.AgentCA) (*tls.C
 	}
 	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	if caFile != "" {
-		caPEM, err := os.ReadFile(caFile)
+		caPEM, err := os.ReadFile(caFile) // #nosec G304, G703 -- caFile is operator-configured CORE_TLS_CA
 		if err != nil {
 			return nil, err
 		}
@@ -452,7 +452,7 @@ func gateProbe() func() error {
 	}
 	c := &http.Client{Timeout: 3 * time.Second, Transport: tr}
 	return func() error {
-		resp, err := c.Get(strings.TrimRight(url, "/") + "/healthz")
+		resp, err := c.Get(strings.TrimRight(url, "/") + "/healthz") // #nosec G704 -- operator-configured gate URL
 		if err != nil {
 			return err
 		}
@@ -570,7 +570,7 @@ func loadTLSBytes(name, v string) ([]byte, error) {
 	if strings.HasPrefix(v, "-----BEGIN") {
 		return []byte(v), nil
 	}
-	b, err := os.ReadFile(v)
+	b, err := os.ReadFile(v) // #nosec G304, G703 -- v is operator-configured TLS material (path or PEM body)
 	if err != nil {
 		var pe *os.PathError
 		if errors.As(err, &pe) {

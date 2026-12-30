@@ -762,7 +762,9 @@ type customRoleJSON struct {
 
 func renderCustomRole(cr store.CustomRole) customRoleJSON {
 	var rules []ruleJSON
-	json.Unmarshal(cr.Rules, &rules)
+	if err := json.Unmarshal(cr.Rules, &rules); err != nil {
+		rules = nil
+	}
 	if rules == nil {
 		rules = []ruleJSON{}
 	}

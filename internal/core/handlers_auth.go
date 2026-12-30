@@ -420,7 +420,7 @@ func (s *Server) writeSessionWith(w http.ResponseWriter, r *http.Request, status
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(sessionCreated{
+	_ = json.NewEncoder(w).Encode(sessionCreated{ // #nosec G117 -- login response deliberately returns the freshly minted session token
 		AccessToken:  access,
 		RefreshToken: refresh,
 		TokenType:    "Bearer",

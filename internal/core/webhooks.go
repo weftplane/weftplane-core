@@ -1262,7 +1262,7 @@ func (s *Server) deliverWebhook(ctx context.Context, job *store.WebhookDeliveryJ
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	code := resp.StatusCode
 	switch {
 	case code >= 200 && code <= 299:

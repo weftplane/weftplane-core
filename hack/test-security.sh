@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 ran=0
 if command -v gosec >/dev/null 2>&1; then
   echo "==> gosec ./..."
-  gosec -quiet -exclude-dir=.git,chart,docs,test ./...
+  gosec -quiet -exclude-generated -exclude-dir=.git,chart,docs,test ./...
   ran=1
 else
   echo "NOTICE: gosec not installed — skipping"

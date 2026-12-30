@@ -38,10 +38,10 @@ import (
 )
 
 const (
-	envBootstrapToken = "WEFT_BOOTSTRAP_TOKEN"
+	envBootstrapToken = "WEFT_BOOTSTRAP_TOKEN" // #nosec G101 -- environment variable name, not a credential
 
-	bootstrapSecretName = "weftplane-core-bootstrap"
-	bootstrapTokenKey   = "token"
+	bootstrapSecretName = "weftplane-core-bootstrap" // #nosec G101 -- Secret resource name, not a credential
+	bootstrapTokenKey   = "token"                    // #nosec G101 -- Secret data key name, not a credential
 	bootstrapTokenTTL   = 24 * time.Hour
 )
 
