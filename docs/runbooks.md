@@ -65,8 +65,15 @@ rising; agents show disconnected; Fleet never sees status.
    cluster; a failing DB blocks replay/ack advancement and status fan-in.
 5. Confirm NetworkPolicy allows agent/LB traffic to `9443` and egress from Core
    to Fleet on the configured `config.fleetURL`. The chart's default-deny policy
-   needs `networkPolicy.ingress.agentCIDRs`/`internalAllowFrom` and
-   `networkPolicy.egress.allowedPorts` adjusted for your topology.
+   is fail-closed: set `networkPolicy.ingress.agentCIDRs`/`internalAllowFrom`
+   for agent/LB ingress and `networkPolicy.egress.allowedCIDRs`/`allowedPeers`
+   (or `networkPolicy.egress.allowAny: true` as an explicit opt-in) for the
+   egress destinations on `allowedPorts`; with no egress destinations
+   configured only DNS egress is rendered. CIDRs are strictly validated
+   (`<ip>/<prefix>`, no whitespace/zone), catch-all (`/0`) entries are refused
+   for ingress CIDRs and refused for `allowedCIDRs` unless the boolean
+   `allowAny: true` is set, and `allowedPeers` is a trusted raw list passed
+   through verbatim without CIDR validation.
 6. If the cluster is being revoked intentionally, confirm the GOAWAY/revocation
    entry was pushed and the cluster's tokens/certs are revoked atomically.
 7. `core_hub_dispatch_lag_seconds` should fall once the agent acks; if it stays

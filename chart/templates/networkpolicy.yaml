@@ -1,26 +1,72 @@
-{{- if .Values.networkPolicy.enabled }}
-{{- $ing := .Values.networkPolicy.ingress -}}
-{{- $eg := .Values.networkPolicy.egress -}}
+{{- $np := .Values.networkPolicy -}}
+{{- if not (kindIs "bool" $np.enabled) -}}
+{{- fail (printf "networkPolicy.enabled must be a boolean (got %s)" (kindOf $np.enabled)) -}}
+{{- end -}}
+{{- if $np.enabled }}
+{{- $ing := $np.ingress -}}
+{{- $eg := $np.egress -}}
+{{- if not (kindIs "bool" $ing.internalSameNamespace) -}}
+{{- fail (printf "networkPolicy.ingress.internalSameNamespace must be a boolean (got %s)" (kindOf $ing.internalSameNamespace)) -}}
+{{- end -}}
+{{- if not (kindIs "bool" $eg.dns) -}}
+{{- fail (printf "networkPolicy.egress.dns must be a boolean (got %s)" (kindOf $eg.dns)) -}}
+{{- end -}}
+{{- if not (kindIs "bool" $eg.allowAny) -}}
+{{- fail (printf "networkPolicy.egress.allowAny must be a boolean (got %s)" (kindOf $eg.allowAny)) -}}
+{{- end -}}
+{{- $publicCIDRs := $ing.publicCIDRs | default list -}}
+{{- $agentCIDRs := $ing.agentCIDRs | default list -}}
+{{- $egPorts := $eg.allowedPorts | default list -}}
+{{- $egCIDRs := $eg.allowedCIDRs | default list -}}
+{{- $egPeers := $eg.allowedPeers | default list -}}
+{{- range $cidr := $publicCIDRs -}}
+{{- include "weftplane-core.validateCIDR" (dict "value" $cidr "key" "networkPolicy.ingress.publicCIDRs" "allowCatchAll" false "catchAllHint" "catch-all CIDRs are not allowed for ingress") -}}
+{{- end -}}
+{{- range $cidr := $agentCIDRs -}}
+{{- include "weftplane-core.validateCIDR" (dict "value" $cidr "key" "networkPolicy.ingress.agentCIDRs" "allowCatchAll" false "catchAllHint" "catch-all CIDRs are not allowed for ingress") -}}
+{{- end -}}
+{{- range $cidr := $egCIDRs -}}
+{{- include "weftplane-core.validateCIDR" (dict "value" $cidr "key" "networkPolicy.egress.allowedCIDRs" "allowCatchAll" $eg.allowAny "catchAllHint" "list explicit destination CIDRs or set core.networkPolicy.egress.allowAny=true") -}}
+{{- end -}}
 {{- $publicFrom := list -}}
 {{- range $ing.publicAllowFrom | default list -}}
+{{- if . -}}
 {{- $publicFrom = append $publicFrom . -}}
 {{- end -}}
-{{- range $ing.publicCIDRs | default list -}}
+{{- end -}}
+{{- range $publicCIDRs -}}
 {{- $publicFrom = append $publicFrom (dict "ipBlock" (dict "cidr" .)) -}}
 {{- end -}}
 {{- range $ing.inClusterAllowFrom | default list -}}
+{{- if . -}}
 {{- $publicFrom = append $publicFrom . -}}
+{{- end -}}
 {{- end -}}
 {{- $internalFrom := list -}}
 {{- if $ing.internalSameNamespace -}}
 {{- $internalFrom = append $internalFrom (dict "podSelector" (dict)) -}}
 {{- end -}}
 {{- range $ing.internalAllowFrom | default list -}}
+{{- if . -}}
 {{- $internalFrom = append $internalFrom . -}}
 {{- end -}}
-{{- range $ing.agentCIDRs | default list -}}
+{{- end -}}
+{{- range $agentCIDRs -}}
 {{- $internalFrom = append $internalFrom (dict "ipBlock" (dict "cidr" .)) -}}
 {{- end -}}
+{{- $hasIngress := or $publicFrom $internalFrom ($ing.extra | default list) -}}
+{{- $egAny := and (gt (len $egPorts) 0) $eg.allowAny -}}
+{{- $egFrom := list -}}
+{{- range $egPeers -}}
+{{- if . -}}
+{{- $egFrom = append $egFrom . -}}
+{{- end -}}
+{{- end -}}
+{{- range $egCIDRs -}}
+{{- $egFrom = append $egFrom (dict "ipBlock" (dict "cidr" .)) -}}
+{{- end -}}
+{{- $egRestricted := and (gt (len $egPorts) 0) (gt (len $egFrom) 0) -}}
+{{- $hasEgress := or $eg.dns $egAny $egRestricted ($eg.extra | default list) -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -34,14 +80,15 @@ spec:
   policyTypes:
     - Ingress
     - Egress
+  {{- if $hasIngress }}
   ingress:
+    {{- if $publicFrom }}
     - ports:
         - protocol: TCP
           port: {{ .Values.containerPort }}
-      {{- with $publicFrom }}
       from:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml $publicFrom | nindent 8 }}
+    {{- end }}
     {{- if $internalFrom }}
     - from:
         {{- toYaml $internalFrom | nindent 8 }}
@@ -52,6 +99,10 @@ spec:
     {{- with $ing.extra }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  {{- if $hasEgress }}
   egress:
     {{- if $eg.dns }}
     - to:
@@ -64,9 +115,17 @@ spec:
         - protocol: TCP
           port: 53
     {{- end }}
-    {{- with $eg.allowedPorts }}
+    {{- if $egAny }}
     - ports:
-        {{- range . }}
+        {{- range $egPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- else if $egRestricted }}
+    - to:
+        {{- toYaml $egFrom | nindent 8 }}
+      ports:
+        {{- range $egPorts }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
@@ -74,4 +133,7 @@ spec:
     {{- with $eg.extra }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+  {{- else }}
+  egress: []
+  {{- end }}
 {{- end }}

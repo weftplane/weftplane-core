@@ -40,17 +40,12 @@ agent-hub listener. Shutdown is graceful on SIGTERM/SIGINT; a `preStop` exec
 hook (`/weftplane-core drain`) calls authenticated `POST /internal/drain` to
 fail readiness ahead of termination.
 
-Install from the published chart or OCI artifact:
-
-```sh
-helm install weftplane-core oci://ghcr.io/weftplane/weftplane-core \
-  --version 1.0.10 -n weftplane-system --create-namespace
-```
-
-See [chart/README.md](chart/README.md) for required Secret references
-(database, signing, TLS, stable chart-generated webhook-encryption and drain
-tokens, optional anchor sink token). Running the binary outside the chart
-requires a non-empty `CORE_WEBHOOK_SECRET_KEY`; startup fails closed without it.
+Install from the published OCI chart or from a chart checkout — see
+[chart/README.md](chart/README.md#install) for the install commands, pinned
+release version, and required Secret references (database, signing, TLS,
+stable chart-generated webhook-encryption and drain tokens, optional anchor
+sink token). Running the binary outside the chart requires a non-empty
+`CORE_WEBHOOK_SECRET_KEY`; startup fails closed without it.
 
 ## Architecture
 
@@ -243,16 +238,27 @@ requires a non-empty `CORE_WEBHOOK_SECRET_KEY`; startup fails closed without it.
   allowlist with preflight handling, per-class rate limiting with `RateLimit-*`
   headers, request-id, idempotency, and security-header middleware. The chart
   ships ConfigMap, HPA, PDB, default-deny NetworkPolicy (public port `8081`
-  defaults to `istio-system` ingress peers), stable generated webhook/drain
-  Secrets with render-time fail-fast guards, and `/weftplane-core drain`
+  defaults to `istio-system` ingress peers; egress is fail-closed with DNS as
+  the only default rule — allowlisted ports render only with explicit
+  `allowedCIDRs`/`allowedPeers` or `allowAny: true`; CIDRs are strictly
+  validated, catch-all `/0` is refused for ingress CIDRs and refused for
+  `allowedCIDRs` unless `allowAny: true`, networkPolicy switches must be YAML
+  booleans, and `allowedPeers` is passed through verbatim as a trusted raw
+  list without CIDR validation), stable generated
+  webhook/drain Secrets with render-time fail-fast guards, optional
+  `image.digest` pinning, and `/weftplane-core drain`
   preStop — see [chart/README.md](chart/README.md).
 
 ## Install
 
-Container image `ghcr.io/weftplane/weftplane-core` (multi-arch, cosign-signed
-with SBOM attestation on release tags), pushed on version tags together with
-the Helm chart in [`chart/`](chart). See [chart/README.md](chart/README.md) for
-values and required secrets.
+Container image `ghcr.io/weftplane/weftplane-core` (multi-arch, keyless
+cosign-signed with SPDX JSON SBOM and SLSA-lite provenance attestations, verified
+in-workflow), pushed on version tags together with the keyless cosign-signed OCI
+Helm chart in [`chart/`](chart); each release creates a GitHub release with the
+chart package attached via the shared `component-release.yml` workflow, which
+requires a successful `ci.yml` push run on `main` for the tagged commit before
+publishing. See
+[chart/README.md](chart/README.md) for values and required secrets.
 
 ## Development
 

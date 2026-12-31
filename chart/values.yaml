@@ -36,15 +36,30 @@ podDisruptionBudget:
 
 networkPolicy:
   # §7.3/§9: default-deny in weftplane-system with explicit allowlists.
+  # Fail-closed convention: CIDR lists default to [] and nothing is rendered
+  # for a peer with no configured peers/CIDRs; broad any-destination rules
+  # require an explicit allowAny opt-in. Booleans (enabled,
+  # ingress.internalSameNamespace, egress.dns, egress.allowAny) must be YAML
+  # booleans; quoted strings fail rendering.
+  # CIDRs in ingress.publicCIDRs, ingress.agentCIDRs, and egress.allowedCIDRs
+  # are strictly validated: <ip>/<prefix>, no whitespace or zone; IPv4 four
+  # decimal octets 0-255 with prefix 0-32; IPv6 1-4 hex digit groups with at
+  # most one "::" (exactly 8 groups without it, fewer with it) and prefix
+  # 0-128. A catch-all is prefix length 0 for either family (any <addr>/0):
+  # refused for ingress.publicCIDRs/agentCIDRs, and for egress.allowedCIDRs
+  # unless egress.allowAny is true.
   enabled: true
   ingress:
     # Public REST + ops port 8081. Default admits only the Istio ingress
     # gateway namespace; override for ingress-nginx/other controllers or
-    # add CIDRs for direct node/load-balancer traffic.
+    # add CIDRs for direct node/load-balancer traffic. When publicAllowFrom,
+    # publicCIDRs, and inClusterAllowFrom are all empty, no public ingress
+    # rule is rendered (port 8081 denies all sources).
     publicAllowFrom:
       - namespaceSelector:
           matchLabels:
             kubernetes.io/metadata.name: istio-system
+    # Strictly validated; catch-all (/0) is refused.
     publicCIDRs: []
     # In-cluster pods admitted to the public port 8081 (same namespace as
     # Core): Console BFF and Studio call http://weftplane-core:8081 directly.
@@ -60,13 +75,23 @@ networkPolicy:
     # whichever peer supplies agent TLS passthrough and node CIDRs.
     internalSameNamespace: true
     internalAllowFrom: []
+    # Strictly validated; catch-all (/0) is refused.
     agentCIDRs: []
     extra: []
   egress:
-    # Port allowlist: 443 HTTPS (IdP/webhooks/anchor sink), 6443 Kubernetes
-    # API post-DNAT (Calico/Canal match after Service DNAT), 5432 Postgres,
-    # 8080 Registry HTTP, 9443 internal spokes (Gate/Fleet/Lens mTLS); extra
-    # entries accept full NetworkPolicyEgressRule YAML.
+    # Fail-closed egress destinations. DNS is the only default egress rule.
+    # allowedPorts are TCP ports eligible for egress; they render only when
+    # destinations are configured via allowedCIDRs/allowedPeers, or when the
+    # unrestricted any-destination rule is explicitly opted into with
+    # allowAny: true (allowAny takes precedence over allowedCIDRs/allowedPeers).
+    # With allowedCIDRs and allowedPeers empty and allowAny false, no rule is
+    # rendered for allowedPorts (only the DNS rule remains when dns: true).
+    # Catch-all CIDRs (any /0, e.g. 0.0.0.0/0, ::/0) are refused unless
+    # allowAny is true.
+    #
+    # Ports: 443 HTTPS (IdP/webhooks/anchor sink), 6443 Kubernetes API
+    # post-DNAT (Calico/Canal match after Service DNAT), 5432 Postgres,
+    # 8080 Registry HTTP, 9443 internal spokes (Gate/Fleet/Lens mTLS).
     dns: true
     allowedPorts:
       - 443
@@ -74,11 +99,28 @@ networkPolicy:
       - 6443
       - 8080
       - 9443
+    # Explicit destination CIDRs (strings) for allowedPorts, e.g.
+    # 10.0.0.0/8 or 2001:db8::/32. Strictly validated per the rules above;
+    # empty renders no destination rule.
+    allowedCIDRs: []
+    # Trusted raw NetworkPolicyPeer entries (namespaceSelector/podSelector/
+    # ipBlock YAML) passed through verbatim into the egress rule's `to` list;
+    # not validated (ipBlock CIDRs here are not CIDR-checked — use
+    # allowedCIDRs for validated entries). Empty renders no destination rule.
+    allowedPeers: []
+    # Boolean opt-in: render the unrestricted any-destination rule.
+    allowAny: false
+    # Escape hatch: full NetworkPolicyEgressRule YAML entries, rendered as-is.
     extra: []
 
 image:
   repository: ghcr.io/weftplane/weftplane-core
-  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  # tag defaults to v-prefixed .Chart.AppVersion; ignored when digest is set.
+  tag: ""
+  # Optional immutable pin: sha256:<64 lowercase hex>. When set the image
+  # renders as repository@digest and overrides tag; malformed values fail
+  # chart rendering.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []

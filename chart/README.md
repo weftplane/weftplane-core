@@ -9,7 +9,7 @@ the central API server of the Weftplane platform. Published to
 From the OCI registry:
 
 ```sh
-helm install weftplane-core oci://ghcr.io/weftplane/weftplane-core --version 1.0.10 -n weftplane-system --create-namespace
+helm install weftplane-core oci://ghcr.io/weftplane/weftplane-core --version 1.0.11 -n weftplane-system --create-namespace
 ```
 
 Or from a checkout of this repository:
@@ -38,9 +38,16 @@ PodDisruptionBudget (`minAvailable: 1`), an HPA (CPU plus optional
 `core_hub_connected_agents` target; 2–5 replicas), and a default-deny
 NetworkPolicy with explicit public/internal ingress (public port `8081`
 defaults to the `istio-system` namespace plus same-namespace Console/Studio
-pods) and DNS/443/5432/6443/8080/9443
-egress allowlists (443 HTTPS, 6443 Kubernetes API post-DNAT on Calico/Canal,
-5432 Postgres, 8080 Registry HTTP, 9443 internal spokes). Chart-managed
+pods; internal port `9443` admits same-namespace pods) and fail-closed egress:
+DNS (`kube-system`, port 53) is the only default egress rule. The TCP port
+allowlist (443 HTTPS, 6443 Kubernetes API post-DNAT on Calico/Canal, 5432
+Postgres, 8080 Registry HTTP, 9443 internal spokes) renders only when
+destinations are explicitly configured through
+`networkPolicy.egress.allowedCIDRs`/`allowedPeers`, or when the unrestricted
+any-destination rule is explicitly opted into with
+`networkPolicy.egress.allowAny: true`; with neither set, no rule is rendered
+for those ports. CIDR lists and networkPolicy booleans are strictly validated
+(see [NetworkPolicy](#networkpolicy)). Chart-managed
 Secrets `<fullname>-webhook` and `<fullname>-drain`
 use Helm `lookup` with `randAlphaNum` and `helm.sh/resource-policy: keep` so
 the same key/token is shared by all replicas and survives restarts/upgrades;
@@ -49,6 +56,63 @@ the chart fails fast if a generated Secret is disabled without an
 `preStop` exec hook (`/weftplane-core drain`, posting the shared drain token to
 `/internal/drain` with `X-Weftplane-Drain-Token`) that fails readiness while
 endpoints propagate.
+
+### NetworkPolicy
+
+CIDR knobs default to `[]` and ingress/egress rules are omitted (or rendered
+as `[]`) when no peer/destination is configured; broad rules require an
+explicit opt-in.
+
+- **CIDR validation:** `networkPolicy.ingress.publicCIDRs`,
+  `networkPolicy.ingress.agentCIDRs`, and `networkPolicy.egress.allowedCIDRs`
+  are strictly validated as `<ip>/<prefix>` with no whitespace or zone.
+  IPv4 requires exactly four decimal octets `0`–`255` and prefix `0`–`32`;
+  IPv6 requires 1–4 hex-digit groups, at most one `::` (exactly 8 groups
+  without it, fewer than 8 with it), and prefix `0`–`128`. Malformed entries
+  fail chart rendering. A catch-all is prefix length `0` for either family
+  (any `<addr>/0`, not only `0.0.0.0/0`/`::/0`): catch-all entries are
+  refused outright in `publicCIDRs` and `agentCIDRs`, and in `allowedCIDRs`
+  unless `networkPolicy.egress.allowAny: true`.
+- **Boolean validation:** `networkPolicy.enabled`,
+  `networkPolicy.ingress.internalSameNamespace`, `networkPolicy.egress.dns`,
+  and `networkPolicy.egress.allowAny` must be YAML booleans; strings such as
+  `"true"` fail chart rendering.
+- **Ingress port `8081`** is rendered only when at least one of
+  `networkPolicy.ingress.publicAllowFrom`, `.publicCIDRs`, or
+  `.inClusterAllowFrom` is non-empty (defaults: the `istio-system` namespace
+  selector plus same-namespace Console and Studio pods). Clearing all three
+  renders no public ingress rule, so port `8081` denies all sources.
+- **Ingress port `9443`** admits same-namespace pods when
+  `networkPolicy.ingress.internalSameNamespace` is `true` (default), plus
+  `internalAllowFrom` peers and `agentCIDRs`.
+- **Egress on `allowedPorts`** is rendered only when
+  `networkPolicy.egress.allowedCIDRs` or `.allowedPeers` is non-empty, or when
+  `networkPolicy.egress.allowAny: true` opts into the unrestricted
+  any-destination rule. `allowAny: true` takes precedence over explicit
+  CIDRs/peers (CIDR entries are still validated, but catch-all is accepted
+  and no CIDR rules are rendered). With `allowAny: false`, catch-all
+  `allowedCIDRs` entries fail rendering.
+- **`networkPolicy.egress.allowedPeers`** is a trusted raw
+  `NetworkPolicyPeer` list (namespaceSelector/podSelector/ipBlock YAML)
+  passed through verbatim into the egress rule's `to` list. It is **not**
+  CIDR-validated — `ipBlock` CIDRs placed here bypass CIDR checking; use
+  `allowedCIDRs` for validated CIDR entries.
+- `networkPolicy.ingress.extra` and `networkPolicy.egress.extra` accept raw
+  NetworkPolicy rule YAML and are rendered as-is (default `[]`).
+
+Example pinned egress destinations:
+
+```yaml
+networkPolicy:
+  egress:
+    allowedCIDRs:
+      - 10.0.0.0/8        # in-cluster Service/pod range
+      - 203.0.113.10/32   # external IdP/webhook destination
+    allowedPeers:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: weftplane-system
+```
 
 The public listener (default port `8081`) serves the REST surface plus
 `/healthz`, `/readyz`, and `/metrics`; the internal listener (default
@@ -93,14 +157,20 @@ Alternatively stage your own token via `bootstrap.existingSecret`
 | `autoscaling.targetCPUUtilizationPercentage` | `70` | CPU utilization target |
 | `autoscaling.targetHubConnectedAgents` | `""` | Optional average `core_hub_connected_agents` custom-metric target |
 | `podDisruptionBudget.enabled` / `.minAvailable` | `true` / `1` | PDB guarding voluntary disruptions |
-| `networkPolicy.enabled` | `true` | Render default-deny NetworkPolicy with allowlists |
-| `networkPolicy.ingress.publicAllowFrom` / `.publicCIDRs` | `istio-system` namespaceSelector / `[]` | Peers/CIDRs allowed to reach port `8081`; default admits only the Istio ingress gateway namespace (override for other controllers or direct CIDR traffic) |
+| `networkPolicy.enabled` | `true` | Render default-deny NetworkPolicy with explicit allowlists (must be a real boolean; a null or non-boolean value fails the render); `false` omits it and skips CIDR/opt-in validation (cluster-wide policy escape hatch) |
+| `networkPolicy.ingress.publicAllowFrom` / `.publicCIDRs` | `istio-system` namespaceSelector / `[]` | Peers/CIDRs allowed to reach port `8081`; default admits only the Istio ingress gateway namespace (override for other controllers or add CIDRs for direct node/load-balancer traffic). `publicCIDRs` are strictly validated (`<ip>/<prefix>`) and catch-all (`/0`) entries are refused. If this list, `publicCIDRs`, and `inClusterAllowFrom` are all empty, no public ingress rule renders |
 | `networkPolicy.ingress.inClusterAllowFrom` | Console and Studio podSelectors | Extra in-cluster NetworkPolicyPeers admitted to port `8081` alongside `publicAllowFrom`/`publicCIDRs`; defaults to same-namespace pods labelled `app.kubernetes.io/name: console` and `app.kubernetes.io/name: studio` (use specific selectors, never an empty `podSelector: {}`) |
-| `networkPolicy.ingress.internalSameNamespace` | `true` | Allow same-namespace pods to reach port `9443` |
-| `networkPolicy.ingress.internalAllowFrom` / `.agentCIDRs` / `.extra` | `[]` | Extra internal-port peers/CIDRs/rules (agent TLS passthrough, node CIDRs) |
-| `networkPolicy.egress.dns` / `.allowedPorts` / `.extra` | `true` / `[443,5432,6443,8080,9443]` / `[]` | Egress allowlist rules (DNS, HTTPS 443, Kubernetes API 6443 post-DNAT, Postgres 5432, Registry HTTP 8080, internal spokes 9443) |
+| `networkPolicy.ingress.internalSameNamespace` | `true` | Allow same-namespace pods to reach port `9443` (must be a YAML boolean) |
+| `networkPolicy.ingress.internalAllowFrom` / `.agentCIDRs` / `.extra` | `[]` | Extra internal-port peers/CIDRs/rules (agent TLS passthrough, node CIDRs). `agentCIDRs` are strictly validated (`<ip>/<prefix>`) and catch-all (`/0`) entries are refused. `extra` accepts raw NetworkPolicyIngressRule YAML |
+| `networkPolicy.egress.dns` | `true` | DNS egress to `kube-system` (port 53 UDP/TCP) (must be a YAML boolean) |
+| `networkPolicy.egress.allowedPorts` | `[443,5432,6443,8080,9443]` | TCP ports eligible for egress: 443 HTTPS, 5432 Postgres, 6443 Kubernetes API post-DNAT, 8080 Registry HTTP, 9443 internal spokes. Rendered only with explicit destinations (`allowedCIDRs`/`allowedPeers`) or `allowAny: true` |
+| `networkPolicy.egress.allowedCIDRs` | `[]` | Explicit destination CIDR strings for `allowedPorts` (e.g. `10.0.0.0/8`, `2001:db8::/32`), strictly validated (`<ip>/<prefix>`, no whitespace/zone; IPv4 octets 0–255 prefix 0–32; IPv6 hex groups with at most one `::`, prefix 0–128). Empty renders no destination rule; catch-all (prefix length 0, any `<addr>/0`) is refused unless `allowAny: true` |
+| `networkPolicy.egress.allowedPeers` | `[]` | Trusted raw `NetworkPolicyPeer` entries (namespace/pod selectors or `ipBlock`) passed through verbatim for `allowedPorts`; **not** CIDR-validated (use `allowedCIDRs` for validated CIDR entries). Empty renders no destination rule |
+| `networkPolicy.egress.allowAny` | `false` | Explicit boolean opt-in: render an unrestricted (any-destination) rule on `allowedPorts`. Takes precedence over `allowedCIDRs`/`allowedPeers` and permits catch-all `allowedCIDRs`; strings such as `"true"` fail rendering |
+| `networkPolicy.egress.extra` | `[]` | Raw NetworkPolicyEgressRule YAML entries rendered as-is |
 | `image.repository` | `ghcr.io/weftplane/weftplane-core` | Container image |
-| `image.tag` | `""` (chart `appVersion`) | Image tag |
+| `image.tag` | `""` (chart `appVersion`) | Image tag; ignored when `image.digest` is set |
+| `image.digest` | `""` | Optional immutable digest pin (`sha256:<64 lowercase hex>`). When set the image renders as `repository@digest` and overrides `image.tag`; malformed values fail chart rendering |
 | `image.pullPolicy` | `IfNotPresent` | Image pull policy |
 | `imagePullSecrets` | `[]` | Pull secrets for private registries |
 | `containerPort` | `8081` | Public listener: REST + `/healthz`, `/readyz`, `/metrics` |

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Weftplane Core API (C1)
-  version: 1.0.10
+  version: 1.0.11
   description: |
     Weftplane Core REST surface (C1) — per design-core.md §5.
     Conventions (§5.1): errors are RFC 9457 `application/problem+json` with

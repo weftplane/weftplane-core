@@ -3,6 +3,67 @@
 The Weftplane control plane: C1 REST API, identity and RBAC, deploy
 orchestration, and the C7 control-stream hub.
 
+## v1.0.11 (2026-12-31)
+
+Hardening and supply-chain train: chart `image.digest` immutable pin support, fail-closed NetworkPolicy egress (`allowedCIDRs`/`allowedPeers`/`allowAny`, strict CIDR validation, catch-all rejection unless opted in; public ingress requires explicit peers), boolean type-checks on NetworkPolicy flags, and the release workflow converted to a thin caller of the shared `component-release.yml`.
+
+### Added
+
+- Chart `image.digest` (default `""`): optional immutable pin in
+  `sha256:<64 lowercase hex>` form. When set, the Deployment renders
+  `repository@digest` and ignores `image.tag`; malformed or non-`sha256`
+  values fail chart rendering. Without it, the existing
+  `repository:tag` behavior (tag defaulting to `v<appVersion>`) is unchanged.
+
+### Changed
+
+- Chart NetworkPolicy is now fail-closed for egress destinations.
+  `networkPolicy.egress.allowedPorts` no longer renders an any-destination
+  rule by default; it renders only when destinations are configured via the
+  new `networkPolicy.egress.allowedCIDRs` (`[]`, CIDR strings) and/or
+  `networkPolicy.egress.allowedPeers` (`[]`, `NetworkPolicyPeer` YAML), or
+  when the new explicit opt-in `networkPolicy.egress.allowAny` (default
+  `false`) is set to `true`. `allowAny: true` takes precedence over explicit
+  destinations and renders the unrestricted ports-only rule.
+  `allowedCIDRs` is strictly validated as `<ip>/<prefix>` with no whitespace
+  or zone (IPv4 four decimal octets 0–255 and prefix 0–32; IPv6 1–4 hex-digit
+  groups, at most one `::`—exactly 8 groups without it, fewer than 8 with
+  it—and prefix 0–128); malformed entries fail rendering, and any catch-all
+  entry (prefix length 0 for either family, any `<addr>/0`, not only
+  `0.0.0.0/0`/`::/0`) fails rendering unless `allowAny: true`.
+  `allowedPeers` is a trusted raw list passed through verbatim and is not
+  CIDR-validated. With `allowedCIDRs` and `allowedPeers` empty and
+  `allowAny: false`, no rule is rendered for `allowedPorts` and only DNS
+  egress (`kube-system`, port 53, when `networkPolicy.egress.dns: true`)
+  remains.
+- Chart NetworkPolicy public ingress (port `8081`) renders its rule only when
+  at least one peer is configured (`publicAllowFrom`, `publicCIDRs`, or
+  `inClusterAllowFrom`). Clearing all three now renders no public ingress
+  rule instead of an unrestricted one; empty ingress/egress rule lists render
+  as `[]` so manifests stay valid. `ingress.publicCIDRs` and
+  `ingress.agentCIDRs` are strictly validated with the same CIDR rules and
+  refuse catch-all (prefix length 0) entries outright, with no opt-in.
+  Default in-cluster selectors (Istio namespace, Console/Studio pods,
+  same-namespace internal port `9443`) are unchanged.
+- Chart NetworkPolicy booleans (`networkPolicy.enabled`,
+  `networkPolicy.ingress.internalSameNamespace`, `networkPolicy.egress.dns`,
+  `networkPolicy.egress.allowAny`) are type-checked and must be YAML
+  booleans; strings such as `"true"` fail rendering.
+- **Upgrade note:** existing installs that relied on the implicit unrestricted
+  egress on `allowedPorts` must set `networkPolicy.egress.allowedCIDRs`
+  and/or `allowedPeers` to their cluster pod/Service CIDRs and external
+  destinations, or explicitly set `networkPolicy.egress.allowAny: true` to
+  preserve the previous behavior.
+- **Release workflow:** `.github/workflows/release.yml` is now a thin caller of
+  the shared `component-release.yml` reusable workflow in `weftplane/weftplane`
+  (pinned to `release-actions-v1`). Each release first waits for a successful
+  `ci.yml` push run on `main` for the tagged commit, then guards the tag
+  against the chart version, keyless cosign-sign the image with SPDX JSON
+  SBOM and SLSA-lite provenance attestations (verified in-workflow), keyless
+  cosign-sign the OCI chart, and create a GitHub release with the chart package
+  attached. Previously
+  published artifacts are not retroactively signed.
+
 ## v1.0.10 (2026-12-30)
 
 Gap-closure train: publish orchestration, events/webhooks and log streaming, workspace lifecycle, IAM/audit/fleet hardening, and chart RBAC/network-policy operations.
